@@ -45,6 +45,8 @@ class LangfuseTracer:
         self.trace_id: str | None = None
         self.session_id: str | None = None
         self.root_span: Any = None
+        self._cached_trace_urls: dict[str, str] = {}
+        self._cached_project_base_url: str | None = None
 
         if client is not None:
             self.client = client
@@ -96,6 +98,44 @@ class LangfuseTracer:
     def is_enabled(self) -> bool:
         """Returns True if Langfuse is configured and active."""
         return self.enabled and self.client is not None
+
+    def get_trace_url(self, trace_id: str | None = None) -> str | None:
+        """Construct the direct web UI URL for a given trace in Langfuse."""
+        if not self.is_enabled:
+            return None
+        tid = trace_id or self.trace_id
+        if not tid:
+            return None
+        if hasattr(self, "_cached_trace_urls") and tid in self._cached_trace_urls:
+            return self._cached_trace_urls[tid]
+        if hasattr(self, "_cached_project_base_url") and self._cached_project_base_url:
+            url = f"{self._cached_project_base_url}/traces/{tid}"
+            if hasattr(self, "_cached_trace_urls"):
+                self._cached_trace_urls[tid] = url
+            return url
+        if self.client:
+            try:
+                url = self.client.get_trace_url(trace_id=tid)
+                if url:
+                    url_str = str(url)
+                    if hasattr(self, "_cached_trace_urls"):
+                        self._cached_trace_urls[tid] = url_str
+                    if "/traces/" in url_str:
+                        self._cached_project_base_url = url_str.split("/traces/")[0]
+                    return url_str
+            except Exception:
+                pass
+        settings = get_settings()
+        base_url = (
+            getattr(settings, "LANGFUSE_HOST", None)
+            or getattr(settings, "LANGFUSE_BASE_URL", None)
+            or "https://cloud.langfuse.com"
+        ).rstrip("/")
+        fallback_url = f"{base_url}/project/traces/{tid}"
+        if hasattr(self, "_cached_trace_urls"):
+            self._cached_trace_urls[tid] = fallback_url
+        return fallback_url
+
 
     def start_assessment_trace(
         self,
@@ -423,6 +463,15 @@ class LangfuseTracer:
                 logger.warning("Langfuse end_assessment_trace failed (non-fatal): %s", exc)
 
 
+_shared_tracer: LangfuseTracer | None = None
+_shared_tracer_lock = threading.Lock()
+
+
 def get_langfuse_tracer() -> LangfuseTracer:
-    """Factory creating a LangfuseTracer configured from application settings."""
-    return LangfuseTracer()
+    """Factory creating or returning the shared singleton LangfuseTracer configured from settings."""
+    global _shared_tracer
+    if _shared_tracer is None:
+        with _shared_tracer_lock:
+            if _shared_tracer is None:
+                _shared_tracer = LangfuseTracer()
+    return _shared_tracer

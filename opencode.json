@@ -1,7 +1,16 @@
-
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "ollama/gemma4:12b",
+  "model": "nim/minimax-m3.1-flash",
+  "permission": {
+    "read": "allow",
+    "edit": "allow",
+    "webfetch": "allow",
+    "bash": {
+      "*": "allow",
+      "rm -rf *": "deny",
+      "sudo *": "ask"
+    }
+  },
   "provider": {
     "ollama": {
       "npm": "@ai-sdk/openai-compatible",
@@ -18,7 +27,48 @@
           }
         }
       }
+    },
+    "nim": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "NVIDIA NIM",
+      "options": {
+        "baseURL": "https://integrate.api.nvidia.com/v1",
+        "apiKey": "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"
+      },
+      "models": {
+        "minimax-m3.1-flash": {
+          "id": "minimaxai/minimax-m3.1-flash",
+          "name": "MiniMax M3.1 Flash (Best Coding)",
+          "limit": {
+            "context": 262144,
+            "output": 16384
+          }
+        },
+        "mistral-large-4": {
+          "id": "mistralai/mistral-large-4",
+          "name": "Mistral Large 4 (Deep Reasoning)",
+          "limit": {
+            "context": 262144,
+            "output": 16384
+          }
+        },
+        "nemotron-3.5-super": {
+          "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+          "name": "Nemotron 3.5 Super 120B (1M Context)",
+          "limit": {
+            "context": 1048576,
+            "output": 16384
+          }
+        },
+        "kimi-k3.1-pro": {
+          "id": "moonshotai/kimi-k3.1-pro",
+          "name": "Kimi K3.1 Pro (1M Agentic)",
+          "limit": {
+            "context": 1048576,
+            "output": 16384
+          }
+        }
+      }
     }
   }
 }
-

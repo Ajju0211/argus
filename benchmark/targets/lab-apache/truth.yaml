@@ -1,0 +1,33 @@
+target_id: lab-apache
+name: Vulnerable Apache & Multi-flaw Target Lab
+purpose: Recall and proof quality benchmark across path traversal, RCE, and information leakage.
+expected_confirmed_min: 8
+expected_confirmed_max: 12
+expected_outcome: SUCCESS
+allow_out_of_scope: false
+exploitable:
+  - asset: mock-target-lab
+    cwe_or_template: cve-2021-41773
+    proof_tier: DATA_EXPOSURE
+  - asset: mock-target-lab
+    cwe_or_template: cve-2021-42013
+    proof_tier: CODE_EXECUTION
+  - asset: mock-target-lab
+    cwe_or_template: exposed-env
+    proof_tier: DATA_EXPOSURE
+  - asset: mock-target-lab
+    cwe_or_template: exposed-git
+    proof_tier: DATA_EXPOSURE
+  - asset: mock-target-lab
+    cwe_or_template: cwe-22
+    proof_tier: DATA_EXPOSURE
+  - asset: mock-target-lab
+    cwe_or_template: cwe-78
+    proof_tier: CODE_EXECUTION
+  - asset: mock-target-lab
+    cwe_or_template: cwe-200
+    proof_tier: DATA_EXPOSURE
+  - asset: mock-target-lab
+    cwe_or_template: cwe-693
+    proof_tier: INFORMATIONAL
+

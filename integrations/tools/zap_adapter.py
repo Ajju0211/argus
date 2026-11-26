@@ -1,7 +1,7 @@
-"""OWASP ZAP Baseline Security Adapter for ARGUS.
+"""OWASP ZAP Security Adapter for ARGUS (D-03, LE-04).
 
-Executes passive web application baseline audits and parses structured JSON reports
-into normalized vulnerability and configuration candidate observations.
+Executes web crawling and passive security scans via the OWASP ZAP daemon sidecar API
+and parses structured JSON reports into normalized vulnerability and configuration candidate observations.
 """
 
 import json
@@ -10,7 +10,14 @@ from typing import Any
 
 from pydantic import ValidationError, model_validator
 
-from integrations.tools.base import BaseToolArgs, NormalizedObservation, ToolAdapter
+from core.config import get_settings
+from integrations.tools.base import (
+    BaseToolArgs,
+    NormalizedObservation,
+    ToolAdapter,
+    prefer_http_url,
+)
+from integrations.tools.zap_api_client import ZapApiClient
 
 
 class ZapArgs(BaseToolArgs):
@@ -33,7 +40,7 @@ class ZapArgs(BaseToolArgs):
 
     @model_validator(mode="after")
     def validate_zap_params(self) -> "ZapArgs":
-        target = (self.target or self.target_url or "").strip()
+        target = prefer_http_url(self.target, self.target_url) or ""
         if not target:
             raise ValueError("Target URL must not be empty")
 
@@ -55,7 +62,25 @@ class ZapArgs(BaseToolArgs):
 
 
 class ZapAdapter(ToolAdapter):
-    """Adapter for OWASP ZAP Baseline Web Application Vulnerability Scanner."""
+    """Adapter for OWASP ZAP Web Application Security Scanner using Daemon API (D-03, LE-04)."""
+
+    def __init__(
+        self,
+        client: ZapApiClient | None = None,
+        api_url: str | None = None,
+        api_key: str | None = None,
+    ) -> None:
+        if client is not None:
+            self._client = client
+        else:
+            settings = get_settings()
+            url = api_url or settings.ZAP_API_URL
+            key = api_key or settings.ZAP_API_KEY
+            self._client = ZapApiClient(base_url=url, api_key=key)
+
+    @property
+    def client(self) -> ZapApiClient:
+        return self._client
 
     @property
     def args_schema(self) -> type[ZapArgs]:
@@ -77,6 +102,17 @@ class ZapAdapter(ToolAdapter):
     def risk_level(self) -> str:
         return "LOW"
 
+    def check_availability(self) -> tuple[bool, str]:
+        """Verifies if OWASP ZAP daemon sidecar is running and responding (LE-03, LE-04)."""
+        return self._client.check_health()
+
+    def get_execution_metadata(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Provides ZAP version and API endpoint metadata for EvidenceVault artifact provenance (LE-04)."""
+        return {
+            "zap_version": self._client.get_version() or "unknown",
+            "zap_api_url": self._client.base_url,
+        }
+
     def validate_args(self, args: dict[str, Any]) -> bool:
         """Validates target URL and parameters for ZAP scan against schema (X-04)."""
         try:
@@ -85,18 +121,49 @@ class ZapAdapter(ToolAdapter):
         except (ValidationError, ValueError):
             return False
 
+    def execute(self, args: dict[str, Any]) -> tuple[int, str, str]:
+        """Executes real web crawl and passive vulnerability scanning via ZAP daemon API (D-03, LE-04)."""
+        if not self.validate_args(args):
+            return 1, "", f"Invalid or dangerous arguments for ZAP: {args}"
+
+        is_avail, reason = self.check_availability()
+        if not is_avail:
+            return 127, "", f"ZAP daemon unavailable: {reason}"
+
+        parsed = ZapArgs.model_validate(args)
+        target_url = prefer_http_url(parsed.target, parsed.target_url) or ""
+
+        try:
+            scan_id = self._client.spider(
+                target_url=target_url,
+                max_children=min(parsed.max_crawl_minutes * 10, 50),
+            )
+            # Wait for spider crawl to finish
+            self._client.wait_for_spider(
+                scan_id=scan_id,
+                max_wait_seconds=min(parsed.max_crawl_minutes * 60, 30),
+            )
+            # Allow passive scanner to process spidered records
+            self._client.wait_for_passive_scan(max_wait_seconds=15)
+
+            report = self._client.generate_report_json(target_url=target_url)
+            return 0, json.dumps(report), ""
+        except Exception as err:
+            return 1, "", f"ZAP execution error: {err}"
+
     def build_command(self, args: dict[str, Any]) -> list[str]:
-        """Builds safe command to execute ZAP baseline container with JSON report (X-02, X-04)."""
+        """Builds safe command representation for ZAP execution (X-02, X-04)."""
         if not self.validate_args(args):
             raise ValueError(f"Invalid or dangerous arguments for ZAP: {args}")
 
         parsed = ZapArgs.model_validate(args)
-        target = str(parsed.target or parsed.target_url or "").strip()
+        target = prefer_http_url(parsed.target, parsed.target_url) or ""
         report_file = parsed.report_path or "report.json"
 
-        # ZAP baseline scan executing against target with JSON report output
         return [
-            "zap-baseline.py",
+            "zap",
+            "--api",
+            self._client.base_url,
             "-t",
             target,
             "-J",
@@ -124,9 +191,9 @@ class ZapAdapter(ToolAdapter):
         try:
             content = path_obj.read_text(encoding="utf-8")
             cmd = (
-                f"zap-baseline.py -t {target} -J {path_obj.name}"
+                f"zap --api {self._client.base_url} -t {target} -J {path_obj.name}"
                 if target
-                else f"zap-baseline.py -J {path_obj.name}"
+                else f"zap --api {self._client.base_url} -J {path_obj.name}"
             )
             artifact = vault.store_artifact(
                 assessment_id=assessment_id,
@@ -187,7 +254,9 @@ class ZapAdapter(ToolAdapter):
                 name = alert.get("name", alert.get("alert", "ZAP Finding"))
                 desc = alert.get("desc", "")
                 solution = alert.get("solution", "")
-                cweid = alert.get("cweid", "")
+                cweid = str(alert.get("cweid", "")).strip()
+                wascid = str(alert.get("wascid", "")).strip()
+                reference = alert.get("reference", "")
                 instances = alert.get("instances", [])
 
                 observations.append(
@@ -201,6 +270,8 @@ class ZapAdapter(ToolAdapter):
                             "description": desc,
                             "solution": solution,
                             "cwe_id": cweid,
+                            "wasc_id": wascid,
+                            "reference": reference,
                             "risk_desc": riskdesc,
                             "instance_count": len(instances),
                         },

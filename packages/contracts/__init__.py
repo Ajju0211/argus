@@ -1,5 +1,13 @@
 """ARGUS Typed Contracts Package."""
 
+from packages.contracts.tools import (
+    Availability,
+    ToolCapability,
+    ToolInvocation,
+    ToolManifest,
+    ToolPermission,
+    ToolResult,
+)
 from packages.contracts.actions import (
     ActionProposal,
     AssessmentDecision,
@@ -14,9 +22,14 @@ from packages.contracts.findings import (
     ConfidenceLevel,
     EvidenceArtifact,
     Finding,
+    FindingVerification,
+    LayerStatus,
     SeverityLevel,
+    VerificationLayer,
 )
 from packages.contracts.scope import (
+    CANONICAL_ACTION_CATEGORIES,
+    CATEGORY_ALIASES,
     ActionConfig,
     ChainConfig,
     ChainStepConfig,
@@ -35,6 +48,9 @@ __all__ = [
     "ActionConfig",
     "ActionProposal",
     "AssessmentDecision",
+    "Availability",
+    "CANONICAL_ACTION_CATEGORIES",
+    "CATEGORY_ALIASES",
     "ChainConfig",
     "ChainStepConfig",
     "ConfidenceLevel",
@@ -42,8 +58,10 @@ __all__ = [
     "EvidenceArtifact",
     "ExploitChainObjective",
     "Finding",
+    "FindingVerification",
     "FootholdEvidence",
     "FootholdType",
+    "LayerStatus",
     "MinimumProofType",
     "NetworkPolicyConfig",
     "PivotRule",
@@ -54,6 +72,12 @@ __all__ = [
     "ScopeDocument",
     "SeverityLevel",
     "TargetConfig",
+    "ToolCapability",
+    "ToolInvocation",
+    "ToolManifest",
+    "ToolPermission",
+    "ToolResult",
+    "VerificationLayer",
     "compute_scope_hash",
     "normalize_scope",
 ]

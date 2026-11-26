@@ -284,7 +284,10 @@ class TestFifteenMandatoryScenarios:
         updates = orchestrator.recon_node(state)
 
         assert updates["discovered_services"] == []
-        assert len(updates["evidence_refs"]) == 1
+        # nmap baseline plus the HTTP fallback probe; each probe keeps its own
+        # artifact so downstream findings can never cite stale evidence.
+        assert len(updates["evidence_refs"]) == 2
+        assert {ref["tool"] for ref in updates["evidence_refs"]} == {"nmap", "http_probe"}
 
     def test_bounded_retry_limit(self) -> None:
         """10. A repeated failed action is retried within a bound."""
@@ -415,7 +418,7 @@ class TestFifteenMandatoryScenarios:
             evidence_vault=vault,
             model_gateway=gateway,
             tool_executor=executor,
-            simulation_mode=True,
+            simulation_mode=False,
         )
         final = orchestrator.run(_state(scope, {"type": "discover_services"}, max_iterations=1))
 
@@ -452,7 +455,7 @@ class TestFifteenMandatoryScenarios:
             evidence_vault=vault,
             model_gateway=gateway,
             tool_executor=executor,
-            simulation_mode=True,
+            simulation_mode=False,
         )
         final = orchestrator.run(
             _state(scope, {"type": "severity_threshold", "min_severity": "HIGH"})

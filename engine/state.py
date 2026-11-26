@@ -22,6 +22,9 @@ class ExecutionBudget(BaseModel):
     iterations_used: int = 0
     model_calls_used: int = 0
     total_tokens_used: int = 0
+    context_tokens_estimated: int = 0
+    context_compaction_count: int = 0
+    context_budget_utilization: float = 0.0  # 0.0-1.0 fraction of available budget used
 
 
 class CancellationState(BaseModel):
@@ -46,6 +49,9 @@ class CompletionEvaluation(BaseModel):
     )
     satisfied_goals: list[str] = Field(default_factory=list)
     verification_evidence_ids: list[str] = Field(default_factory=list)
+    criteria_results: list[dict[str, Any]] = Field(default_factory=list)
+    unmet_criteria: list[str] = Field(default_factory=list)
+    proof_tier: str | None = None
     summary: str = ""
 
 
@@ -56,8 +62,17 @@ class RecoveryState(BaseModel):
 
     consecutive_failures: int = 0
     max_consecutive_failures: int = 3
+    consecutive_blocks: int = 0
+    max_consecutive_blocks: int = 3
+    max_replans: int = 8
     active_backoff_seconds: float = 0.0
     last_failure_type: str | None = None
+    # Concrete failure context, retained so diagnosis/replanning can act on it
+    # even after ``current_action`` has been cleared.
+    last_error: str | None = None
+    last_failed_tool: str | None = None
+    last_failed_action_id: str | None = None
+    last_failed_fingerprint: str | None = None
     retry_counts_by_action: dict[str, int] = Field(default_factory=dict)
 
 
@@ -76,15 +91,24 @@ class AssessmentState(TypedDict):
     # Dynamic Capability Context
     tool_registry_version: str
     available_tools: list[dict[str, Any]]  # Tool descriptors from Module 03
+    capabilities: list[dict[str, Any]]  # Preflight readiness probes for registry tools (LE-03)
+
+    # Environment & Universal Connectivity Context (LE-08)
+    environment_type: str | None
+    environment_discovered_targets: list[dict[str, Any]]
+    connectivity_routes: dict[str, Any]
+    active_network_attachments: list[str]
 
     # Knowledge Base & Topology
-    discovered_assets: list[str]  # ["192.168.100.5", "lab-target.local"]
+    discovered_assets: list[str]  # ["192.168.100.5", "target.internal"]
     unauthorized_discovered_assets: list[str]  # Discovered hosts outside scope policy, segregated from planner
     discovered_services: list[
         dict[str, Any]
-    ]  # [{"port": 8080, "service": "http", "version": "Apache 2.4.49"}]
+    ]  # [{"port": 8080, "service": "http", "version": "1.0.0"}]
     observations: list[dict[str, Any]]  # Normalized observation structures
     research_refs: list[dict[str, Any]]  # Tavily retrieved CVE intelligence & advisories
+    latest_research: dict[str, Any] | None  # Last RESEARCH_INTEL event (query, sources, iteration)
+    research_history: list[dict[str, Any]]  # Complete log of threat research queries
     footholds: list[dict[str, Any]]  # Serialized FootholdEvidence list proving compromised source hosts
 
     # Planning & Audit History
@@ -100,8 +124,10 @@ class AssessmentState(TypedDict):
     # Findings & Integrity
     evidence_refs: list[dict[str, Any]]  # List of {"evidence_id": "...", "sha256": "..."}
     findings: list[dict[str, Any]]  # Verified & potential findings
+    rejected_findings: list[dict[str, Any]]  # Findings rejected during verification pipeline (FV-04)
 
     # Reporting & Telemetry
+    execution_mode: str  # Canonical mode: "live" | "simulation" (D-02, LE-01)
     simulation_mode: bool  # Whether the run used simulated tool output (C-05)
     report_markdown: str  # Final generated Markdown report (E-03)
     report_path: str | None  # On-disk report location, when written
@@ -114,6 +140,9 @@ class AssessmentState(TypedDict):
     cancellation: dict[str, Any]  # Serialized CancellationState
     recovery: dict[str, Any]  # Serialized RecoveryState
     completion: dict[str, Any]  # Serialized CompletionEvaluation
+    failure_diagnosis: dict[str, Any] | None  # Action failure diagnosis (DP-03)
+    replan_count: int  # Adaptive replan iteration counter (DP-04)
     started_at: str
     deadline_at: str | None
     stop_reason: str | None
+    context_summary: dict[str, Any] | None  # Persisted compaction snapshot

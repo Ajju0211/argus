@@ -1,34 +1,50 @@
-# ARGUS Master Documentation
+# ARGUS Technical Documentation
 
-This directory contains the master requirements, architectural specifications, and design history for the ARGUS Autonomous Penetration Testing Platform.
-
----
-
-## Documents
-
-| Document | Description |
-|---|---|
-| **[`PROJECT_EXPLAINED.md`](PROJECT_EXPLAINED.md)** | **Master System Walkthrough & Plain-English Guide:** Explains what ARGUS is, how it works from every perspective, what is currently live, how data flows, and how network redirection works. |
-| **[`BIFROST_TAVILY_MODEL_LOOP.md`](BIFROST_TAVILY_MODEL_LOOP.md)** | **Bifrost + Tavily Deep Dive:** How to connect LLM providers inside Bifrost, how models are selected, how Tavily is triggered, and exactly what happens inside each LangGraph loop iteration — including current implementation gaps and fixes. |
-| **[`BIFROST_AND_TAVILY_GUIDE.md`](BIFROST_AND_TAVILY_GUIDE.md)** | Operations guide for running and verifying the Bifrost gateway and Tavily integration across local and Docker environments. |
-| **[`ARGUS_Requirements_and_Build_Specification.md`](ARGUS_Requirements_and_Build_Specification.md)** | The comprehensive master specification for Geek Room / Global AI Hackathon 2026 (Track A: Challenge 03). Contains full functional requirements, compliance rules, risks, and roadmap. |
-| **[`ARGUS_MVP_ARCHITECTURE_SPEC.md`](ARGUS_MVP_ARCHITECTURE_SPEC.md)** | The architectural blueprint for the MVP: Ports-and-Adapters modular monolith, LangGraph state machine, data models, and 11-day build breakdown. |
+Welcome to the ARGUS technical documentation repository. This directory houses the comprehensive architecture specifications, deep-dive workflow manuals, and operational mechanics for the ARGUS Autonomous Penetration Testing Platform.
 
 ---
 
-## Modular Specifications
+## 📚 Core Documentation Index
 
-For modular, actionable specifications broken down by capability, see the **[`specs/`](../specs/README.md)** directory:
-- `specs/00-overview-and-scope.md`
-- `specs/01-safety-and-policy-engine.md`
-- `specs/02-agent-orchestrator-and-recovery.md`
-- `specs/03-tool-engine-and-adapters.md`
-- `specs/04-evidence-vault-and-verification.md`
-- `specs/05-sponsor-integrations.md`
-- `specs/06-api-contracts-and-persistence.md`
-- `specs/07-frontend-and-judge-dashboard.md`
-- `specs/08-testing-evaluation-and-labs.md`
-- `specs/09-team-plan-and-milestones.md`
+| Document | Description | Focus Areas |
+| :--- | :--- | :--- |
+| **[System Architecture (Layer-by-Layer)](./SYSTEM_ARCHITECTURE.md)** | End-to-end architectural breakdown of the complete platform across all 9 operational layers. | UI HUD, FastAPI Gateway, LangGraph Core, Bifrost AI Gateway, Zero-Trust Policy Engine, Tool Sandbox, Evidence Vault, and Target Lab. |
+| **[LangGraph Loop Deep Dive](./LANGGRAPH_LOOP_DEEP_DIVE.md)** | Dedicated, node-by-node technical manual on the autonomous LangGraph execution loop written from scratch. | 11 Graph nodes, 5 conditional edges, ReAct planning mechanics, state schema mutations, adaptive error recovery, and proof verification. |
 
-Implementation status is tracked in [`tasks/remediation/README.md`](../tasks/remediation/README.md), not in this index.
+---
+
+## 🗺️ High-Level System Map
+
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│                        ARGUS ARCHITECTURAL MAP                         │
+├────────────────────────────────────────────────────────────────────────┤
+│ Layer 1: Next.js 15 Cyber Command Dashboard (SSE Real-Time Telemetry) │
+│                                   │                                    │
+│ Layer 2: FastAPI REST & SSE Gateway (SQLite WAL + Durable Workers)     │
+│                                   │                                    │
+│ Layer 3: LangGraph 11-Node Stateful Execution Machine                  │
+│                                   │                                    │
+│ Layer 4: Self-Hosted Maxim AI Bifrost Gateway (:8080) + Langfuse       │
+│                                   │                                    │
+│ Layer 5: Fail-Closed Zero-Trust Policy Engine & DNS Pinning Firewall   │
+│                                   │                                    │
+│ Layer 6: Isolated Tool Execution (Nmap, Nuclei, ZAP, Ffuf, HTTP)       │
+│                                   │                                    │
+│ Layer 7: SHA-256 Cryptographic Evidence Vault & 3-Layer Verification   │
+│                                   │                                    │
+│ Layer 8: Evidence-Backed Deliverable Reporting (Markdown & PDF)        │
+│                                   │                                    │
+│ Layer 9: Mock Target Lab (Apache 2.4.49 CVE-2021-41773 & 12 Flaws)    │
+└────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## ⚡ Quick References
+
+- **System Architecture:** [`SYSTEM_ARCHITECTURE.md`](./SYSTEM_ARCHITECTURE.md)
+- **LangGraph Loop Engine:** [`LANGGRAPH_LOOP_DEEP_DIVE.md`](./LANGGRAPH_LOOP_DEEP_DIVE.md)
+- **Implementation Specs:** [`../specs/`](../specs/README.md)
+- **Target Lab Vulnerabilities:** [`../infrastructure/docker/lab/KNOWN_VULNERABILITIES.md`](../infrastructure/docker/lab/KNOWN_VULNERABILITIES.md)
 

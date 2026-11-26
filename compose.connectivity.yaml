@@ -1,0 +1,28 @@
+# ARGUS — Dynamic Docker Network Connectivity Extension (LE-08)
+#
+# Usage:
+#   docker compose -f compose.dev.yaml -f compose.connectivity.yaml up
+#   or
+#   docker compose -f compose.prod.yaml -f compose.connectivity.yaml up -d
+#
+# Provides the least-privilege HAProxy Docker Socket Proxy sidecar, enabling
+# ARGUS to discover and attach to authorized Docker lab networks without
+# API or worker containers ever mounting /var/run/docker.sock directly (LE-04).
+
+services:
+  # Hardened Docker Engine API Proxy with strict path ACLs (LE-08)
+  docker-proxy:
+    image: haproxy:2.8-alpine
+    container_name: argus-docker-proxy
+    restart: unless-stopped
+    volumes:
+      - ./infrastructure/docker/proxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      argus-lab:
+        aliases:
+          - docker-proxy
+          - argus-docker-proxy
+    security_opt:
+      - no-new-privileges:true
+

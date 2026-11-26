@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import time
@@ -14,9 +15,14 @@ from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
+# Same-origin cookie set by the Next.js dashboard middleware. `EventSource`
+# cannot send custom headers, so the SSE stream authenticates with this cookie
+# (or an explicit `api_key` query parameter as a fallback).
+API_KEY_COOKIE = "argus_api_key"
+
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from apps.api.database import TERMINAL_STATUSES
@@ -33,7 +39,8 @@ from core.reporting.report_generator import ReportGenerator
 from core.scope.validator import ScopeValidator
 from engine.graph import create_initial_state
 from integrations.langfuse import LangfuseTracer
-from packages.contracts.findings import Finding
+from packages.contracts.findings import Finding, LayerStatus
+from core.findings.reproducer import FindingReproducer
 from packages.contracts.scope import compute_scope_hash, normalize_scope
 
 
@@ -50,6 +57,19 @@ def verify_api_key(request: Request) -> str:
         token = auth_header[7:].strip()
     elif "x-api-key" in request.headers:
         token = request.headers["x-api-key"].strip()
+
+    if not token:
+        # Browser EventSource cannot set Authorization/X-API-Key headers.
+        # The dashboard sets this HttpOnly same-origin cookie so the SSE stream
+        # (and normal fetches) authenticate transparently.
+        token = (request.cookies.get(API_KEY_COOKIE) or "").strip()
+
+    if not token and request.method == "GET" and request.url.path.endswith(
+        ("/events", "/stream")
+    ):
+        # Fallback for non-browser stream clients that cannot set headers or
+        # cookies. Restricted to the read-only telemetry endpoints.
+        token = (request.query_params.get("api_key") or "").strip()
 
     if not token or token != configured_key:
         raise HTTPException(
@@ -71,7 +91,7 @@ router = APIRouter(
 )
 
 
-def _summary(record: dict[str, Any], request: Request) -> AssessmentDetail:
+def _summary(record: dict[str, Any], request: Request, tracer: Any | None = None) -> AssessmentDetail:
     state = record.get("state") or {}
     assessment_id = record["id"]
     report_md = record.get("report_path_md")
@@ -95,11 +115,34 @@ def _summary(record: dict[str, Any], request: Request) -> AssessmentDetail:
     objective_data = record.get("objective") or "discover_services"
 
     findings = state.get("findings", [])
-    if not findings:
-        db = getattr(request.app.state, "db", None)
-        if db:
-            findings = db.get_findings(assessment_id) or []
-    total_findings = len(findings)
+    db = getattr(request.app.state, "db", None)
+    if not findings and db:
+        findings = db.get_findings(assessment_id) or []
+    from core.findings.finding_verifier import deduplicate_findings
+    total_findings = len(deduplicate_findings(findings))
+
+    from core.errors import classify_failure, get_recommended_steps
+
+    failure_code = record.get("failure_code")
+    failure_message = record.get("failure_message") or record.get("error")
+    if not failure_code and (record.get("status") == "FAILED" or record.get("outcome") == "FAILED"):
+        candidate = failure_message or state.get("stop_reason")
+        if candidate:
+            failure_code = classify_failure(candidate)
+    rec_steps = get_recommended_steps(failure_code) if failure_code else []
+
+    queue_position = None
+    try:
+        queue_position = db.queue_position(assessment_id) if db else None
+    except Exception:  # noqa: BLE001 - queue metadata is advisory
+        queue_position = None
+
+    if tracer is None:
+        from integrations.langfuse.tracer import get_langfuse_tracer
+        tracer = getattr(request.app.state, "tracer", None) or get_langfuse_tracer()
+    lf_trace_id = record.get("langfuse_trace_id") or state.get("langfuse_trace_id")
+    lf_session_id = record.get("langfuse_session_id") or state.get("langfuse_session_id")
+    lf_url = tracer.get_trace_url(lf_trace_id) if lf_trace_id else None
 
     return AssessmentDetail(
         id=assessment_id,
@@ -109,8 +152,12 @@ def _summary(record: dict[str, Any], request: Request) -> AssessmentDetail:
         target=target,
         objective=objective_data,
         simulation=record["simulation"],
+        execution_mode=record.get("execution_mode") or ("simulation" if record.get("simulation") else "live"),
         summary=record.get("summary"),
         error=record.get("error"),
+        failure_code=failure_code,
+        failure_message=failure_message,
+        recommended_steps=rec_steps,
         created_at=record["created_at"],
         updated_at=record.get("updated_at"),
         completed_at=record.get("completed_at"),
@@ -129,89 +176,299 @@ def _summary(record: dict[str, Any], request: Request) -> AssessmentDetail:
         telemetry=state.get("telemetry", []),
         budget=state.get("budget", {}),
         is_terminal=record["status"] in TERMINAL_STATUSES,
+        is_live=bool(getattr(request.app.state, "runner", None) and request.app.state.runner.is_active(assessment_id))
+        or bool(db and db.lease_is_valid(assessment_id)),
+        queue_position=queue_position,
+        attempts=int(record.get("attempts") or 0),
+        resume_from_node=record.get("resume_from_node"),
         assessment_id=assessment_id,
-        langfuse_trace_id=record.get("langfuse_trace_id"),
-        langfuse_session_id=record.get("langfuse_session_id"),
-        langfuse_configured=LangfuseTracer().is_enabled,
+        langfuse_trace_id=lf_trace_id,
+        langfuse_session_id=lf_session_id,
+        langfuse_configured=tracer.is_enabled,
+        langfuse_url=lf_url,
     )
 
 
-def _parse_scope(payload: AssessmentCreate) -> tuple[Any, str]:
-    scope_input = (
-        payload.scope_yaml
-        if payload.scope_yaml is not None
-        else (payload.scope if payload.scope is not None else payload.scope_document)
+async def _parse_scope(payload: AssessmentCreate) -> tuple[Any, str]:
+    from core.scope.interpretation import interpret_natural_language_scope
+    from core.scope.natural_language import looks_like_natural_language
+
+    has_prompt = payload.prompt is not None and bool(payload.prompt.strip())
+    has_file = payload.file_content is not None and bool(payload.file_content.strip())
+    has_yaml_or_scope = bool(
+        payload.scope_yaml is not None
+        or payload.scope is not None
+        or payload.scope_document is not None
     )
-    if scope_input is None:
+
+    target_val = (
+        payload.target.value
+        if isinstance(payload.target, AssessmentTarget)
+        else (str(payload.target) if payload.target is not None else None)
+    )
+
+    if not has_prompt and not has_file and not has_yaml_or_scope and target_val is None:
         raise HTTPException(
             status_code=HTTP_422,
-            detail="Scope document is required.",
+            detail="Provide a prompt, scope document, or target to create an assessment.",
         )
 
-    try:
-        if isinstance(scope_input, str):
-            scope_raw = scope_input
-            scope = ScopeValidator.parse_yaml_string(scope_raw)
-        else:
-            scope = normalize_scope(scope_input)
+    # 1. Fast path for confirmed scope document with digest
+    if payload.scope_digest and payload.scope_document:
+        scope = normalize_scope(payload.scope_document)
+        scope_raw = yaml.safe_dump(scope.model_dump(mode="json"), sort_keys=True)
+        return scope, scope_raw
+
+    # 1b. Fast path if canonical scope_yaml already matches pre-confirmed digest
+    if payload.scope_digest and isinstance(payload.scope_yaml, str):
+        try:
+            candidate_scope = ScopeValidator.parse_yaml_string(payload.scope_yaml)
+            if compute_scope_hash(candidate_scope) == payload.scope_digest:
+                valid, reason = ScopeValidator.validate_scope_document(candidate_scope)
+                if valid:
+                    return candidate_scope, payload.scope_yaml
+        except Exception:
+            pass
+
+    # 2. Strict YAML / JSON scope document path (when explicit structured scope is provided without a prompt)
+    if not has_prompt and not has_file and has_yaml_or_scope:
+        raw_scope = (
+            payload.scope_yaml
+            if payload.scope_yaml is not None
+            else (payload.scope if payload.scope is not None else payload.scope_document)
+        )
+        if isinstance(raw_scope, str):
+            if not looks_like_natural_language(raw_scope):
+                try:
+                    scope = ScopeValidator.parse_yaml_string(raw_scope)
+                except (ValueError, TypeError, yaml.YAMLError) as exc:
+                    raise HTTPException(
+                        status_code=HTTP_422,
+                        detail=f"Invalid scope document: {exc}",
+                    ) from exc
+                valid, reason = ScopeValidator.validate_scope_document(scope)
+                if not valid:
+                    is_expired = "expired" in str(reason).lower()
+                    status_code = status.HTTP_400_BAD_REQUEST if is_expired else HTTP_422
+                    raise HTTPException(status_code=status_code, detail=f"Scope rejected: {reason}")
+                return scope, raw_scope
+            # If it DOES look like natural language, fall through to AI interpretation
+        elif isinstance(raw_scope, dict):
+            try:
+                scope = normalize_scope(raw_scope)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=HTTP_422,
+                    detail=f"Invalid scope document: {exc}",
+                ) from exc
+            valid, reason = ScopeValidator.validate_scope_document(scope)
+            if not valid:
+                is_expired = "expired" in str(reason).lower()
+                status_code = status.HTTP_400_BAD_REQUEST if is_expired else HTTP_422
+                raise HTTPException(status_code=status_code, detail=f"Scope rejected: {reason}")
             scope_raw = yaml.safe_dump(scope.model_dump(mode="json"), sort_keys=True)
-    except (ValueError, TypeError, yaml.YAMLError) as exc:
-        raise HTTPException(
-            status_code=HTTP_422,
-            detail=f"Invalid scope document: {exc}",
-        ) from exc
+            return scope, scope_raw
 
-    valid, reason = ScopeValidator.validate_scope_document(scope)
-    if not valid:
-        # Check if expired or schema violation
-        is_expired = "expired" in str(reason).lower()
-        status_code = status.HTTP_400_BAD_REQUEST if is_expired else HTTP_422
-        raise HTTPException(
-            status_code=status_code,
-            detail=f"Scope rejected: {reason}",
+    # 3. AI Scope interpretation for all prompts, uploaded files, targets, and prose scope_yamls
+    use_ai = getattr(payload, "use_ai", True)
+    raw_text = (
+        payload.prompt
+        if has_prompt
+        else (
+            payload.file_content
+            if has_file
+            else (
+                payload.scope_yaml
+                if payload.scope_yaml is not None
+                else (
+                    payload.scope
+                    if isinstance(payload.scope, str)
+                    else (f"Assess target {target_val}" if target_val else "")
+                )
+            )
         )
+    )
 
-    calculated_hash = compute_scope_hash(scope)
-    if payload.imported_scope_hash and payload.imported_scope_hash != calculated_hash:
-        raise HTTPException(
-            status_code=HTTP_422,
-            detail=(
-                f"Scope hash mismatch: imported_scope_hash '{payload.imported_scope_hash}' "
-                f"does not match calculated '{calculated_hash}'."
-            ),
-        )
+    if use_ai and raw_text and raw_text.strip():
+        try:
+            ai_result = await interpret_natural_language_scope(
+                raw_text,
+                filename=payload.filename,
+                ports=payload.ports,
+                target=target_val,
+            )
+            if ai_result.is_valid and ai_result.scope_document:
+                scope = ai_result.scope_document
+                scope_raw = ai_result.normalized_yaml or yaml.safe_dump(
+                    scope.model_dump(mode="json"), sort_keys=True
+                )
+                return scope, scope_raw
+            if not ai_result.is_valid and ai_result.errors:
+                is_expired = any("expired" in str(e).lower() for e in ai_result.errors)
+                status_code = status.HTTP_400_BAD_REQUEST if is_expired else HTTP_422
+                raise HTTPException(
+                    status_code=status_code,
+                    detail=f"Scope rejected: {'; '.join(ai_result.errors)}",
+                )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("AI scope interpretation encountered an error; falling back to deterministic: %s", exc)
 
-    return scope, scope_raw
+    # 4. Fallback deterministic parsing
+    if target_val:
+        scope = ScopeValidator.derive_autonomous_scope(target_val, ports=payload.ports)
+        scope_raw = yaml.safe_dump(scope.model_dump(mode="json"), sort_keys=True)
+        return scope, scope_raw
+
+    raise HTTPException(
+        status_code=HTTP_422,
+        detail="Could not resolve a valid scope from the provided prompt or target.",
+    )
+
+
+def _queue_mode(request: Request) -> str:
+    return str(getattr(request.app.state, "queue_mode", "inline")).lower()
+
+
+def _uses_worker_queue(request: Request) -> bool:
+    """True when the API enqueues work for the dedicated worker process."""
+    return _queue_mode(request) == "worker"
+
+
+def _job_is_live(request: Request, assessment_id: str, record: dict[str, Any]) -> bool:
+    """True when a background thread/worker is actually executing this run."""
+    if record.get("status") != "RUNNING":
+        return False
+    runner = getattr(request.app.state, "runner", None)
+    if runner is not None and runner.is_active(assessment_id):
+        return True
+    return request.app.state.db.lease_is_valid(assessment_id)
+
+
+def _enqueue_assessment(
+    request: Request,
+    assessment_id: str,
+    *,
+    reason: str,
+    resume_node: str | None = None,
+) -> None:
+    """Place an assessment on the durable worker queue."""
+    database = request.app.state.db
+    database.enqueue(assessment_id, resume_node=resume_node)
+    database.append_event(
+        assessment_id,
+        "assessment_queued",
+        data={
+            "reason": reason,
+            "queue": "durable-sqlite",
+            "mode": "worker",
+            "resume_from_node": resume_node,
+        },
+    )
 
 
 @router.post("", status_code=status.HTTP_201_CREATED, response_model=AssessmentDetail)
-def create_assessment(payload: AssessmentCreate, request: Request) -> AssessmentDetail:
+async def create_assessment(payload: AssessmentCreate, request: Request) -> AssessmentDetail:
     """Create assessment & validate scope (Spec 06 / Spec 12). Stages as READY or auto-launches."""
     app = request.app
     settings = app.state.settings
-    simulation = (
-        payload.simulation if payload.simulation is not None else app.state.simulation_default
-    )
-    if not simulation and not settings.BIFROST_API_KEY:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=(
-                "Live assessments require ARGUS_BIFROST_API_KEY. "
-                "Set simulation=true for a clearly-labelled offline demo."
-            ),
+    if payload.execution_mode is not None:
+        simulation = (payload.execution_mode.lower() == "simulation")
+    else:
+        simulation = (
+            payload.simulation if payload.simulation is not None else app.state.simulation_default
         )
 
-    scope, scope_raw = _parse_scope(payload)
+    if simulation:
+        from core.config import is_simulation_allowed
+
+        # LE-01: Production environment strictly rejects simulation under all conditions
+        if (settings and getattr(settings, "ENV", "").lower() == "production") or os.getenv("ARGUS_ENV", "").lower() == "production":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Simulation mode is rejected in production environment (ARGUS_ENV=production). Set ARGUS_EXECUTION_MODE=live.",
+            )
+
+        if not is_simulation_allowed(settings):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Simulation mode is disabled. It can only be enabled in test environments "
+                    "or when ARGUS_DEV_MODE=true is set."
+                ),
+            )
+    else:
+        from core.config import validate_live_assessment_config
+
+        is_valid, err_msg = validate_live_assessment_config(settings)
+        if not is_valid:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=err_msg,
+            )
+
+    scope, scope_raw = await _parse_scope(payload)
     assessment_id = f"asm-{uuid4().hex[:12]}"
     scope_hash = compute_scope_hash(scope)
 
-    if isinstance(payload.target, AssessmentTarget):
+    if payload.require_confirmation:
+        if payload.auto_confirm and not payload.scope_digest:
+            payload.scope_digest = scope_hash
+        if not payload.scope_digest:
+            raise HTTPException(
+                status_code=HTTP_422,
+                detail=(
+                    "A confirmed scope digest is required. Parse the scope, review the "
+                    "read-back, and send the scope digest back."
+                ),
+            )
+        if payload.scope_digest != scope_hash:
+            raise HTTPException(
+                status_code=HTTP_422,
+                detail=(
+                    "Scope digest mismatch: the scope changed after it was read back. "
+                    "Re-parse the scope and confirm the current digest."
+                ),
+            )
+        if "objective" not in payload.model_fields_set and not getattr(scope, "objective", None):
+            raise HTTPException(
+                status_code=HTTP_422,
+                detail="An objective choice is required before the assessment can be created.",
+            )
+
+    if payload.target is None:
+        first_host = (
+            scope.targets.allowed_hosts[0]
+            if scope.targets.allowed_hosts
+            else (scope.targets.allowed_subnets[0] if scope.targets.allowed_subnets else None)
+        )
+        if first_host is None:
+            raise HTTPException(
+                status_code=HTTP_422,
+                detail="Scope authorizes no host or subnet to use as the assessment target.",
+            )
+        first_port = scope.ports.allowed_ports[0] if scope.ports.allowed_ports else None
+        if "/" in first_host:
+            target = {"type": "network", "value": first_host}
+        else:
+            scheme = "https" if first_port == 443 else "http"
+            target_value = f"{scheme}://{first_host}" + (f":{first_port}" if first_port else "")
+            target = {"type": "web", "value": target_value}
+    elif isinstance(payload.target, AssessmentTarget):
         target = payload.target.model_dump(mode="json")
     else:
-        target = {"type": "web", "value": str(payload.target)}
+        target_str = str(payload.target)
+        target_type = "web" if target_str.startswith(("http://", "https://")) else "network"
+        target = {"type": target_type, "value": target_str}
 
     database = app.state.db
-    initial_status = "QUEUED" if payload.auto_start else "READY"
+    # The durable worker only claims rows in the QUEUED state. In inline mode
+    # the row must therefore start as READY so a background worker cannot win
+    # the race with the API's own atomic claim in runner.launch().
+    initial_status = (
+        "QUEUED" if (payload.auto_start and _uses_worker_queue(request)) else "READY"
+    )
     obj_data = (
         payload.objective
         if isinstance(payload.objective, (str, dict))
@@ -225,7 +482,7 @@ def create_assessment(payload: AssessmentCreate, request: Request) -> Assessment
         lf_session_id = assessment_id
         try:
             lf_trace_id = tracer.client.create_trace_id()
-        except Exception:
+        except Exception:  # noqa: BLE001 - tracing must not block assessment creation
             lf_trace_id = None
 
     database.create(
@@ -237,6 +494,7 @@ def create_assessment(payload: AssessmentCreate, request: Request) -> Assessment
         scope=scope.model_dump(mode="json"),
         scope_raw=scope_raw,
         simulation=simulation,
+        execution_mode="simulation" if simulation else "live",
         max_iterations=payload.max_iterations,
         langfuse_trace_id=lf_trace_id,
         langfuse_session_id=lf_session_id,
@@ -248,6 +506,7 @@ def create_assessment(payload: AssessmentCreate, request: Request) -> Assessment
             "target": target,
             "objective": obj_data,
             "simulation": simulation,
+            "execution_mode": "simulation" if simulation else "live",
             "max_iterations": payload.max_iterations,
             "status": initial_status,
             "scope_hash": scope_hash,
@@ -271,15 +530,18 @@ def create_assessment(payload: AssessmentCreate, request: Request) -> Assessment
         )
 
     if payload.auto_start:
-        app.state.runner.launch(
-            assessment_id,
-            scope=scope,
-            scope_raw=scope_raw,
-            target=target,
-            objective=obj_data if isinstance(obj_data, dict) else {"type": str(obj_data)},
-            simulation=simulation,
-            max_iterations=payload.max_iterations,
-        )
+        if _uses_worker_queue(request):
+            _enqueue_assessment(request, assessment_id, reason="auto_start")
+        else:
+            app.state.runner.launch(
+                assessment_id,
+                scope=scope,
+                scope_raw=scope_raw,
+                target=target,
+                objective=obj_data if isinstance(obj_data, dict) else {"type": str(obj_data)},
+                simulation=simulation,
+                max_iterations=payload.max_iterations,
+            )
 
     record = database.get(assessment_id)
     assert record is not None
@@ -290,7 +552,9 @@ def create_assessment(payload: AssessmentCreate, request: Request) -> Assessment
 def list_assessments(request: Request, limit: int = 20) -> list[AssessmentSummary]:
     """Return the most recent assessments for the dashboard."""
     records = request.app.state.db.list_recent(limit=max(1, min(limit, 100)))
-    return [_summary(record, request) for record in records]
+    from integrations.langfuse.tracer import get_langfuse_tracer
+    tracer = getattr(request.app.state, "tracer", None) or get_langfuse_tracer()
+    return [_summary(record, request, tracer=tracer) for record in records]
 
 
 @router.get("/{assessment_id}", response_model=AssessmentDetail)
@@ -318,19 +582,25 @@ def delete_assessment(assessment_id: str, request: Request) -> StatusResponse:
     if record["status"] not in TERMINAL_STATUSES:
         database.request_cancel(assessment_id)
         terminate_active_processes(assessment_id)
-        runner = getattr(app.state, "runner", None)
-        if runner is not None:
-            deadline = time.monotonic() + 5.0
-            while runner.is_active(assessment_id) and time.monotonic() < deadline:
-                time.sleep(0.05)
-            if runner.is_active(assessment_id):
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "Assessment cancellation is still in progress. "
-                        "Please retry deletion in a moment."
-                    ),
-                )
+        if record["status"] == "QUEUED":
+            database.update_assessment(
+                assessment_id, status="CANCELLED", completed_at=datetime.now(UTC).isoformat()
+            )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            live_record = database.get(assessment_id) or record
+            if not _job_is_live(request, assessment_id, live_record):
+                break
+            time.sleep(0.1)
+        live_record = database.get(assessment_id) or record
+        if _job_is_live(request, assessment_id, live_record):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Assessment cancellation is still in progress. "
+                    "Please retry deletion in a moment."
+                ),
+            )
 
     artifacts_dir = Path(app.state.artifacts_dir).resolve()
     assessment_dir = (artifacts_dir / assessment_id).resolve()
@@ -359,7 +629,7 @@ def confirm_scope(
 
     scope = normalize_scope(record["scope"])
     is_valid, reason = ScopeValidator.validate_scope_document(scope)
-    if not valid:
+    if not is_valid:
         raise HTTPException(status_code=422, detail=f"Cannot confirm invalid scope: {reason}")
 
     scope_hash = compute_scope_hash(scope)
@@ -387,8 +657,11 @@ def start_assessment(assessment_id: str, request: Request) -> StatusResponse:
         raise HTTPException(status_code=404, detail="Assessment not found")
 
     status_val = record["status"]
-    if status_val == "RUNNING":
+    if status_val == "RUNNING" and _job_is_live(request, assessment_id, record):
         return StatusResponse(status="RUNNING")
+    if status_val == "RUNNING":
+        # Stale RUNNING row left behind by a dead worker: re-enqueue from checkpoint.
+        logger.warning("Re-enqueuing stale RUNNING assessment %s", assessment_id)
     if status_val in TERMINAL_STATUSES:
         raise HTTPException(status_code=400, detail="Cannot start a completed assessment")
 
@@ -415,17 +688,29 @@ def start_assessment(assessment_id: str, request: Request) -> StatusResponse:
     objective = record["objective"]
     obj_dict = objective if isinstance(objective, dict) else {"type": str(objective)}
 
-    database.update_assessment(assessment_id, status="RUNNING")
-    app.state.runner.launch(
-        assessment_id,
-        scope=scope,
-        scope_raw=record["scope_raw"],
-        target=target,
-        objective=obj_dict,
-        simulation=record["simulation"],
-        max_iterations=record["max_iterations"],
-    )
-    return StatusResponse(status="RUNNING")
+    database.clear_pause(assessment_id)
+    database.clear_cancel(assessment_id)
+
+    if _uses_worker_queue(request):
+        _enqueue_assessment(request, assessment_id, reason="manual_start")
+    else:
+        # launch() claims the row atomically; a background worker cannot pick
+        # the same assessment up while this run is executing.
+        started = app.state.runner.launch(
+            assessment_id,
+            scope=scope,
+            scope_raw=record["scope_raw"],
+            target=target,
+            objective=obj_dict,
+            simulation=record["simulation"],
+            max_iterations=record["max_iterations"],
+        )
+        if not started:
+            raise HTTPException(
+                status_code=409,
+                detail="Assessment is already being executed by another runner.",
+            )
+    return StatusResponse(status="QUEUED" if _uses_worker_queue(request) else "RUNNING")
 
 
 @router.post("/{assessment_id}/pause", response_model=StatusResponse)
@@ -442,15 +727,26 @@ def pause_assessment(assessment_id: str, request: Request) -> StatusResponse:
         raise HTTPException(status_code=400, detail="Cannot pause a finished assessment")
 
     database.request_pause(assessment_id)
+    database.release_job(assessment_id)
+
+    current = database.get(assessment_id) or record
+    if current["status"] in {"QUEUED", "READY"}:
+        database.update_assessment(assessment_id, status="PAUSED")
+        database.append_event(
+            assessment_id,
+            "assessment_paused",
+            data={"message": "Queued assessment paused before execution."},
+        )
+        return StatusResponse(status="PAUSED")
 
     # Ensure a checkpoint is immediately available
     checkpoint = database.get_latest_checkpoint(assessment_id)
     if checkpoint is None:
-        state = record.get("state")
+        state = current.get("state")
         if not state:
-            scope = normalize_scope(record["scope"])
-            target = record["target"]
-            objective = record["objective"]
+            scope = normalize_scope(current["scope"])
+            target = current["target"]
+            objective = current["objective"]
             state = dict(
                 create_initial_state(
                     assessment_id=assessment_id,
@@ -459,8 +755,8 @@ def pause_assessment(assessment_id: str, request: Request) -> StatusResponse:
                     if isinstance(objective, dict)
                     else {"type": str(objective)},
                     scope=scope,
-                    scope_yaml_raw=record["scope_raw"],
-                    max_iterations=record["max_iterations"],
+                    scope_yaml_raw=current["scope_raw"],
+                    max_iterations=current["max_iterations"],
                 )
             )
         checkpoint_id = f"chk-{uuid4().hex[:12]}"
@@ -489,32 +785,81 @@ def pause_assessment(assessment_id: str, request: Request) -> StatusResponse:
 
 @router.post("/{assessment_id}/resume", response_model=StatusResponse)
 def resume_assessment(assessment_id: str, request: Request) -> StatusResponse:
-    """Resume execution from latest saved checkpoint (Spec 06)."""
+    """Resume execution from latest saved checkpoint for PAUSED or FAILED runs (Item 3)."""
     app = request.app
     database = app.state.db
     record = database.get(assessment_id)
     if record is None:
         raise HTTPException(status_code=404, detail="Assessment not found")
 
-    if record["status"] == "RUNNING":
-        return StatusResponse(status="RUNNING")
-    if record["status"] in TERMINAL_STATUSES:
+    rec_status = record["status"]
+    if rec_status == "RUNNING":
+        if _job_is_live(request, assessment_id, record):
+            return StatusResponse(status="RUNNING")
+        logger.warning("Re-enqueuing stale RUNNING assessment %s on resume", assessment_id)
+        # The row is no longer owned by a live executor. Reset it to a
+        # claimable state so runner.launch() can take the atomic claim.
+        database.update_assessment(
+            assessment_id,
+            status="PAUSED",
+            worker_id=None,
+            lease_expires_at=None,
+            heartbeat_at=None,
+        )
+    elif rec_status == "FAILED":
+        from core.errors import RESUMABLE_FAILURE_CODES, classify_failure
+
+        failure_code = record.get("failure_code")
+        if not failure_code:
+            failure_code = classify_failure(
+                record.get("error") or record.get("summary") or ""
+            )
+
+        checkpoint = database.get_latest_checkpoint(assessment_id)
+        if failure_code not in RESUMABLE_FAILURE_CODES and checkpoint is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot resume failed assessment: failure code '{failure_code}' is not resumable and no checkpoint exists.",
+            )
+    elif rec_status in {"PAUSED", "READY"}:
+        pass
+    elif rec_status in TERMINAL_STATUSES:
         raise HTTPException(status_code=400, detail="Cannot resume a finished assessment")
-    if record["status"] != "PAUSED":
-        raise HTTPException(status_code=400, detail="Only paused assessments can be resumed")
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Only paused, ready, or failed resumable assessments can be resumed",
+        )
 
     database.clear_pause(assessment_id)
-    database.update_assessment(assessment_id, status="RUNNING")
+    database.clear_cancel(assessment_id)
 
     checkpoint = database.get_latest_checkpoint(assessment_id)
     checkpoint_state = None
     if checkpoint:
         try:
-            checkpoint_state = json.loads(checkpoint["checkpoint_blob"].decode("utf-8"))
+            chk_payload = json.loads(checkpoint["checkpoint_blob"].decode("utf-8"))
+            if isinstance(chk_payload, dict) and "state" in chk_payload:
+                checkpoint_state = chk_payload["state"]
+            else:
+                checkpoint_state = chk_payload
         except Exception:  # noqa: BLE001
             checkpoint_state = record.get("state")
     else:
         checkpoint_state = record.get("state")
+
+    if isinstance(checkpoint_state, str):
+        try:
+            checkpoint_state = json.loads(checkpoint_state)
+        except Exception:  # noqa: BLE001 - corrupt state falls back to a fresh resume
+            checkpoint_state = None
+
+    if isinstance(checkpoint_state, dict):
+        checkpoint_state["status"] = "RUNNING"
+        checkpoint_state["stop_reason"] = None
+        if isinstance(checkpoint_state.get("completion"), dict):
+            checkpoint_state["completion"]["is_completed"] = False
+            checkpoint_state["completion"]["outcome"] = "IN_PROGRESS"
 
     scope = normalize_scope(record["scope"])
     is_valid, reason = ScopeValidator.validate_scope_document(scope)
@@ -524,28 +869,81 @@ def resume_assessment(assessment_id: str, request: Request) -> StatusResponse:
             detail=f"Cannot resume assessment: {reason}",
         )
 
-    # Verify scope hash consistency between checkpoint and current scope
-    current_scope_raw = record.get("scope_raw", "")
-    current_scope_hash = hashlib.sha256(current_scope_raw.encode("utf-8")).hexdigest()
+    # Verify scope hash consistency between frozen record/checkpoint and current scope
+    current_scope_hash = compute_scope_hash(scope)
+    current_raw_hash = hashlib.sha256(record.get("scope_raw", "").encode("utf-8")).hexdigest()
+    frozen_scope_hash = None
     if isinstance(checkpoint_state, dict):
-        saved_scope_hash = checkpoint_state.get("scope_snapshot_hash") or checkpoint_state.get("scope_hash")
-        if saved_scope_hash and saved_scope_hash != current_scope_hash:
+        frozen_scope_hash = (
+            checkpoint_state.get("scope_snapshot_hash") or checkpoint_state.get("scope_hash")
+        )
+    if not frozen_scope_hash:
+        events = database.get_events(assessment_id)
+        for ev in events:
+            data = ev.get("data") or {}
+            if data.get("scope_hash"):
+                frozen_scope_hash = data.get("scope_hash")
+                break
+
+    if frozen_scope_hash:
+        frozen_clean = str(frozen_scope_hash).strip()
+        frozen_hex = frozen_clean.replace("sha256:", "")
+        valid_hashes = {
+            current_scope_hash,
+            current_scope_hash.replace("sha256:", ""),
+            current_raw_hash,
+            f"sha256:{current_raw_hash}",
+        }
+        if frozen_clean not in valid_hashes and frozen_hex not in valid_hashes:
             raise HTTPException(
                 status_code=400,
-                detail="Scope hash mismatch: authorized scope was modified while assessment was paused.",
+                detail=f"Scope hash mismatch: frozen scope hash '{frozen_scope_hash}' does not match current authorized scope.",
             )
 
     target = record["target"]
     objective = record["objective"]
     obj_dict = objective if isinstance(objective, dict) else {"type": str(objective)}
 
+    resumed_iter = 0
+    if isinstance(checkpoint_state, dict):
+        resumed_iter = checkpoint_state.get("budget", {}).get("iterations_used", 0)
+
+    resume_node = record.get("resume_from_node")
+    if not resume_node and isinstance(checkpoint_state, dict):
+        if checkpoint_state.get("findings") or checkpoint_state.get("action_history"):
+            resume_node = "plan_action"
+        elif checkpoint_state.get("discovered_services") or checkpoint_state.get("discovered_assets"):
+            resume_node = "normalize_observations"
+
     database.append_event(
         assessment_id,
         "assessment_resumed",
-        data={"checkpoint_id": checkpoint["id"] if checkpoint else None},
+        data={
+            "checkpoint_id": checkpoint["id"] if checkpoint else None,
+            "resumed_iteration": resumed_iter,
+            "resumed_from_node": resume_node,
+            "scope_hash": current_scope_hash,
+            "timestamp": datetime.now(UTC).isoformat(),
+        },
     )
 
-    app.state.runner.launch(
+    database.update_assessment(
+        assessment_id,
+        error=None,
+        failure_code=None,
+        failure_message=None,
+    )
+
+    if _uses_worker_queue(request):
+        database.update_assessment(assessment_id, status="QUEUED")
+        _enqueue_assessment(
+            request, assessment_id, reason="resume", resume_node=resume_node
+        )
+        return StatusResponse(status="QUEUED")
+
+    # launch() claims the row atomically (PAUSED/FAILED/QUEUED -> RUNNING), so
+    # a background worker cannot pick up the same assessment concurrently.
+    started = app.state.runner.launch(
         assessment_id,
         scope=scope,
         scope_raw=record["scope_raw"],
@@ -554,7 +952,13 @@ def resume_assessment(assessment_id: str, request: Request) -> StatusResponse:
         simulation=record["simulation"],
         max_iterations=record["max_iterations"],
         initial_state=checkpoint_state,
+        resume_from_node=resume_node,
     )
+    if not started:
+        raise HTTPException(
+            status_code=409,
+            detail="Assessment is already being executed by another runner.",
+        )
     return StatusResponse(status="RUNNING")
 
 
@@ -570,10 +974,36 @@ def cancel_assessment(assessment_id: str, request: Request) -> StatusResponse:
 
     database.request_cancel(assessment_id)
     terminate_active_processes(assessment_id)
+    database.release_job(assessment_id)
+
+    now_iso = datetime.now(UTC).isoformat()
+    summary_text = (
+        "Assessment cancelled while paused."
+        if record["status"] == "PAUSED"
+        else "Assessment cancelled before execution."
+        if record["status"] in {"QUEUED", "READY"}
+        else "Assessment cancelled by user request."
+    )
+    database.update_assessment(
+        assessment_id,
+        status="CANCELLED",
+        outcome="CANCELLED",
+        summary=summary_text,
+        completed_at=now_iso,
+    )
     database.append_event(
         assessment_id,
         "cancel_requested",
         data={"message": "Cancellation requested by user. Active tool processes terminated."},
+    )
+    database.append_event(
+        assessment_id,
+        "assessment_completed",
+        data={
+            "status": "CANCELLED",
+            "outcome": "CANCELLED",
+            "summary": summary_text,
+        },
     )
     return StatusResponse(status="CANCELLED")
 
@@ -603,9 +1033,22 @@ async def stream_assessment_events(assessment_id: str, request: Request) -> Stre
     async def event_generator() -> Any:
         cursor = last_event_id
         idle_ticks = 0
+        backlog_total = await run_in_threadpool(
+            database.count_events_after, assessment_id, cursor
+        )
+        replaying = backlog_total > 0
+        replayed = 0
+        if replaying:
+            yield (
+                "event: replay_started\n"
+                f"data: {json.dumps({'count': backlog_total, 'cursor': cursor})}\n\n"
+            )
+
         while True:
-            events = await run_in_threadpool(database.events_after, assessment_id, cursor)
-            for event in events:
+            events = await run_in_threadpool(
+                database.events_after, assessment_id, cursor, 500
+            )
+            for index, event in enumerate(events):
                 cursor = event["id"]
                 event_data = event.get("data")
                 payload_obj: dict[str, Any] = (
@@ -618,6 +1061,21 @@ async def stream_assessment_events(assessment_id: str, request: Request) -> Stre
                 payload_obj.setdefault("event_id", event["id"])
                 payload = json.dumps(payload_obj, default=str)
                 yield f"id: {cursor}\nevent: {event['event_type']}\ndata: {payload}\n\n"
+
+                if replaying:
+                    replayed += 1
+                    # Pace the backlog so a returning client sees a stream
+                    # rather than an instant dump of the whole history.
+                    if index and index % 25 == 0:
+                        await asyncio.sleep(0.05)
+
+            if replaying and len(events) < 500:
+                replaying = False
+                yield (
+                    "event: replay_complete\n"
+                    f"data: {json.dumps({'replayed': replayed})}\n\n"
+                )
+
             current = await run_in_threadpool(database.get, assessment_id)
             if current is None:
                 break
@@ -637,8 +1095,14 @@ async def stream_assessment_events(assessment_id: str, request: Request) -> Stre
         cast(Any, event_generator()),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            # `no-transform` is load-bearing: compression middlewares (including
+            # Next.js, which proxies this endpoint) buffer a gzip stream until
+            # it closes, so the browser would only see the whole backlog at the
+            # end of the run instead of live events. It also keeps every other
+            # intermediary (nginx, CDNs) from re-encoding the stream.
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
+            # nginx-specific: disable response buffering for this stream.
             "X-Accel-Buffering": "no",
         },
     )
@@ -656,6 +1120,8 @@ def get_assessment_findings(assessment_id: str, request: Request) -> list[Findin
     if not raw_findings:
         state = record.get("state") or {}
         raw_findings = state.get("findings", [])
+    from core.findings.finding_verifier import deduplicate_findings
+    raw_findings = deduplicate_findings(raw_findings)
 
     results: list[Finding] = []
     for f in raw_findings:
@@ -667,9 +1133,105 @@ def get_assessment_findings(assessment_id: str, request: Request) -> list[Findin
     return results
 
 
+@router.post("/{assessment_id}/findings/{finding_id}/retest")
+def retest_finding(
+    assessment_id: str,
+    finding_id: str,
+    request: Request,
+) -> dict[str, Any]:
+    """Re-runs reproducer to verify whether an identified flaw has been remediated (RP-05)."""
+    if not _SAFE_ID_RE.match(assessment_id):
+        raise HTTPException(status_code=400, detail="Invalid assessment_id")
+
+    database = request.app.state.db
+    record = database.get(assessment_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+
+    findings = database.get_findings(assessment_id)
+    if not findings:
+        state = record.get("state") or {}
+        findings = state.get("findings", [])
+
+    target_finding = next((f for f in findings if f.get("finding_id") == finding_id or f.get("id") == finding_id), None)
+    if not target_finding:
+        raise HTTPException(status_code=404, detail=f"Finding '{finding_id}' not found")
+
+    # Load scope from original assessment record (RP-05 policy)
+    scope_yaml = record.get("scope_yaml") or ""
+    scope = None
+    if scope_yaml:
+        try:
+            scope = ScopeValidator.parse_yaml(scope_yaml)
+        except Exception:
+            pass
+
+    artifacts_dir = Path(request.app.state.artifacts_dir).resolve()
+    vault = EvidenceVault(base_dir=artifacts_dir)
+    reproducer = FindingReproducer(scope=scope, evidence_vault=vault)
+
+    # Derive target URL from retest_command, reproduction_steps, or affected_asset
+    retest_cmd = target_finding.get("retest_command") or target_finding.get("reproduction_steps") or ""
+    url_match = re.search(r"https?://[^\s\"\']+", retest_cmd)
+    if url_match:
+        target_url = url_match.group(0)
+    else:
+        asset = str(target_finding.get("affected_asset", "")).strip()
+        target_url = asset if asset.startswith(("http://", "https://")) else f"http://{asset}"
+
+    title_lower = str(target_finding.get("title", "")).lower()
+    if "path traversal" in title_lower or "traversal" in title_lower or "cwe-22" in title_lower:
+        claim_type = "path_traversal"
+    elif "command injection" in title_lower or "rce" in title_lower or "cwe-78" in title_lower:
+        claim_type = "command_injection"
+    elif "xss" in title_lower or "cross-site scripting" in title_lower or "cwe-79" in title_lower:
+        claim_type = "xss"
+    elif "sql injection" in title_lower or "sqli" in title_lower or "cwe-89" in title_lower:
+        claim_type = "sql_injection"
+    else:
+        claim_type = "generic_http"
+
+    repro_res = reproducer.reproduce(
+        claim_type=claim_type,
+        target_url=target_url,
+        assessment_id=assessment_id,
+    )
+
+    if repro_res.success:
+        result = "STILL_VULNERABLE"
+        reason = "Vulnerability still actively reproducible with verified evidence"
+    elif repro_res.status == LayerStatus.FAILED and "policy gate denied" in (repro_res.reason or "").lower():
+        result = "UNVERIFIABLE"
+        reason = repro_res.reason or "Retest blocked by scope policy"
+    else:
+        result = "REMEDIATED"
+        reason = f"Vulnerability remediation verified: {repro_res.reason or 'Probe failed to reproduce defect'}"
+        # Update finding confidence to REMEDIATED in database
+        target_finding["confidence"] = "REMEDIATED"
+        target_finding["remediated_at"] = datetime.now(UTC).isoformat()
+        database.save_finding(assessment_id, target_finding)
+
+    retest_record = {
+        "retest_id": f"ret-{uuid4().hex[:8]}",
+        "assessment_id": assessment_id,
+        "finding_id": finding_id,
+        "result": result,
+        "evidence_id": repro_res.evidence_id,
+        "tested_at": datetime.now(UTC).isoformat(),
+        "reason": reason,
+    }
+    database.save_retest(assessment_id, retest_record)
+    return retest_record
+
+
 @router.get("/{assessment_id}/evidence/{evidence_id}")
-def download_evidence(assessment_id: str, evidence_id: str, request: Request) -> PlainTextResponse:
-    """Download raw artifact file securely (Spec 06)."""
+def download_evidence(
+    assessment_id: str,
+    evidence_id: str,
+    request: Request,
+    meta: bool = Query(False, description="Return JSON metadata with raw payload"),
+) -> Response:
+    """Download raw artifact file securely (Spec 06). Supports ?meta=true for rich JSON verification data."""
     if not _SAFE_ID_RE.match(assessment_id) or not _SAFE_ID_RE.match(evidence_id):
         raise HTTPException(status_code=400, detail="Invalid assessment_id or evidence_id")
 
@@ -682,6 +1244,7 @@ def download_evidence(assessment_id: str, evidence_id: str, request: Request) ->
     vault = EvidenceVault(base_dir=artifacts_dir)
     try:
         content = vault.read_artifact_content(assessment_id, evidence_id)
+        artifact = vault.get_artifact(assessment_id, evidence_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -691,7 +1254,54 @@ def download_evidence(assessment_id: str, evidence_id: str, request: Request) ->
             detail=f"Evidence artifact '{evidence_id}' not found for assessment '{assessment_id}'",
         )
 
-    return PlainTextResponse(content, media_type="text/plain")
+    headers = {
+        "X-Argus-Sha256": artifact.sha256 if artifact else "",
+        "X-Argus-Tool": artifact.tool_name if artifact else "unknown",
+        "X-Argus-Command": (artifact.command_executed or "") if artifact else "",
+    }
+
+    if meta or request.headers.get("accept") == "application/json":
+        data = artifact.model_dump(mode="json") if artifact else {
+            "evidence_id": evidence_id,
+            "assessment_id": assessment_id,
+            "sha256": "",
+            "tool_name": "unknown",
+        }
+        data["content"] = content
+        return JSONResponse(data, headers=headers)
+
+    return PlainTextResponse(content, media_type="text/plain", headers=headers)
+
+
+@router.get("/{assessment_id}/trace")
+def download_trace(assessment_id: str, request: Request) -> Any:
+    """Download durable JSONL execution trace artifact (OT-02)."""
+    if not _SAFE_ID_RE.match(assessment_id):
+        raise HTTPException(status_code=400, detail="Invalid assessment_id")
+    database = request.app.state.db
+    record = database.get(assessment_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+
+    artifacts_dir = Path(request.app.state.artifacts_dir).resolve()
+    trace_path = artifacts_dir / assessment_id / "trace.jsonl"
+    if trace_path.exists():
+        return FileResponse(
+            path=str(trace_path),
+            media_type="application/x-ndjson",
+            filename=f"trace-{assessment_id}.jsonl",
+        )
+
+    # Fallback to DB events if trace.jsonl file on disk is not present
+    events = database.get_events(assessment_id)
+    if not events:
+        raise HTTPException(status_code=404, detail="Trace artifact not found")
+    lines = [json.dumps(ev, default=str) for ev in events]
+    return PlainTextResponse(
+        content="\n".join(lines) + "\n",
+        media_type="application/x-ndjson",
+        headers={"Content-Disposition": f'attachment; filename="trace-{assessment_id}.jsonl"'},
+    )
 
 
 @router.get("/{assessment_id}/report")

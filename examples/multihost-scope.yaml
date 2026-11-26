@@ -1,0 +1,43 @@
+# ARGUS multi-host scope example.
+#
+# Three authorized hosts, each with its own port set. The union of these ports
+# becomes the global allow-list used by the policy firewall, while the per-host
+# sets are preserved for the "What was read" host table.
+#
+# The built-in refusals (loopback, link-local, cloud metadata) still apply and
+# cannot be overridden by this document.
+
+schema_version: "1.0"
+assessment_id: "asm-multihost-example"
+name: "Multi-host scope example"
+
+targets:
+  hosts:
+    - host: "10.0.0.10"
+      ports: "80, 443"
+    - host: "app.example.com"
+      ports: "8000-8002"
+    - host: "https://api.example.com:8443"
+      ports: 8443
+  allowed_subnets: []
+  denied_hosts:
+    - "169.254.169.254"
+    - "127.0.0.1"
+
+ports:
+  allowed_ports: [80, 443, 8000, 8001, 8002, 8443]
+  denied_ports: [22, 25, 445]
+
+actions:
+  allowed_categories:
+    - "network_recon"
+    - "web_crawl"
+    - "passive_vuln_scan"
+
+network_policy:
+  redirect_policy: strict_same_host
+
+metadata:
+  note: >
+    Prose that merely mentions a host does not authorize it. Only entries under
+    targets.hosts are treated as scope.

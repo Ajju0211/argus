@@ -324,3 +324,241 @@ class TestBifrostClient:
         assert client.get_auth_header() == "Basic b3BlcmF0b3I6c2VjcmV0"
         decision, _ = await client.complete_structured(prompt="test", schema=AssessmentDecision)
         assert decision.decision_type == DecisionType.EXECUTE_ACTION
+
+    @pytest.mark.asyncio
+    async def test_recovers_from_groq_400_failed_generation(self, sample_decision_json: str) -> None:
+        """Verifies automatic recovery when Groq returns 400 with failed_generation payload."""
+        fenced_generation = f"```json\n{sample_decision_json}\n```"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Failed to validate JSON. Please adjust your prompt. See 'failed_generation' for more details.",
+                        "type": "invalid_request_error",
+                        "code": "json_validate_failed",
+                        "failed_generation": fenced_generation,
+                    }
+                },
+                headers={"X-Bifrost-Provider": "groq"},
+            )
+
+        transport = httpx.MockTransport(handler)
+        client = BifrostClient(api_key="test-key", transport=transport)
+
+        decision, telemetry = await client.complete_structured(prompt="plan", schema=AssessmentDecision)
+        assert decision.decision_type == DecisionType.EXECUTE_ACTION
+        assert telemetry.provider_used == "groq"
+
+    @pytest.mark.asyncio
+    async def test_recovers_from_groq_400_by_retrying_without_json_mode(self, sample_decision_json: str) -> None:
+        """Verifies retry without response_format succeeds when Groq grammar validator rejects prompt."""
+        attempt_count = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempt_count
+            attempt_count += 1
+            body = json.loads(request.content.decode("utf-8"))
+
+            if attempt_count == 1:
+                assert body.get("response_format") == {"type": "json_object"}
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "message": "Failed to validate JSON. Please adjust your prompt. See 'failed_generation' for more details.",
+                            "type": "invalid_request_error",
+                            "code": "json_validate_failed",
+                        }
+                    },
+                )
+            else:
+                # Second attempt must omit response_format
+                assert "response_format" not in body
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": f"```json\n{sample_decision_json}\n```"}}],
+                        "usage": {"prompt_tokens": 150, "completion_tokens": 60, "total_tokens": 210},
+                    },
+                    headers={"X-Bifrost-Provider": "groq"},
+                )
+
+        transport = httpx.MockTransport(handler)
+        client = BifrostClient(api_key="test-key", transport=transport)
+
+        decision, telemetry = await client.complete_structured(prompt="plan", schema=AssessmentDecision)
+        assert attempt_count == 2
+        assert decision.decision_type == DecisionType.EXECUTE_ACTION
+        assert telemetry.total_tokens == 210
+
+    @pytest.mark.asyncio
+    async def test_recovers_from_failure_via_fallback_model(self, sample_decision_json: str) -> None:
+        """Verifies fallback model is invoked when primary model fails completely."""
+        models_called: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            models_called.append(body["model"])
+
+            if body["model"] == "anthropic/claude-3-5-sonnet-20241022":
+                return httpx.Response(500, json={"error": {"message": "Internal error"}})
+            elif body["model"] == "openai/gpt-4o":
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": sample_decision_json}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                    },
+                    headers={"X-Bifrost-Provider": "openai"},
+                )
+            return httpx.Response(500, json={"error": {"message": "Unknown model"}})
+
+        transport = httpx.MockTransport(handler)
+        client = BifrostClient(
+            api_key="test-key",
+            primary_model="anthropic/claude-3-5-sonnet-20241022",
+            fallback_model="openai/gpt-4o",
+            transport=transport,
+        )
+
+        decision, telemetry = await client.complete_structured(prompt="plan", schema=AssessmentDecision)
+        assert decision.decision_type == DecisionType.EXECUTE_ACTION
+        assert "openai/gpt-4o" in models_called
+        assert telemetry.fallback_triggered is True
+
+    @pytest.mark.asyncio
+    async def test_recovers_from_429_rate_limit(self, sample_decision_json: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verifies 429 rate limit triggers backoff sleep and subsequent retry."""
+        import asyncio
+
+        sleep_called = False
+
+        async def fake_sleep(secs: float) -> None:
+            nonlocal sleep_called
+            sleep_called = True
+
+        monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+        call_count = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return httpx.Response(
+                    429,
+                    json={
+                        "error": {
+                            "message": "Rate limit reached on TPM. Please try again in 0.5s.",
+                            "type": "tokens",
+                            "code": "rate_limit_exceeded",
+                        },
+                        "extra_fields": {"retry_after_ms": 500},
+                    },
+                    headers={"Retry-After": "1"},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": sample_decision_json}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 25, "total_tokens": 75},
+                },
+                headers={"X-Bifrost-Provider": "groq"},
+            )
+
+        transport = httpx.MockTransport(handler)
+        client = BifrostClient(api_key="test-key", transport=transport)
+
+        decision, telemetry = await client.complete_structured(prompt="plan", schema=AssessmentDecision)
+        assert call_count == 2
+        assert sleep_called is True
+        assert decision.decision_type == DecisionType.EXECUTE_ACTION
+
+    @pytest.mark.asyncio
+    async def test_recovers_from_repeated_429_rate_limit(self, sample_decision_json: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verifies repeated 429 rate limits trigger multiple backoff retries and succeed."""
+        import asyncio
+
+        sleep_calls: list[float] = []
+
+        async def fake_sleep(secs: float) -> None:
+            sleep_calls.append(secs)
+
+        monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+        call_count = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal call_count
+            call_count += 1
+            if call_count in (1, 2):
+                return httpx.Response(
+                    429,
+                    json={
+                        "error": {
+                            "message": "Rate limit reached on TPM. Please try again in 0.5s.",
+                            "type": "tokens",
+                            "code": "rate_limit_exceeded",
+                        },
+                    },
+                    headers={"Retry-After": "2"},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": sample_decision_json}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 25, "total_tokens": 75},
+                },
+                headers={"X-Bifrost-Provider": "groq"},
+            )
+
+        transport = httpx.MockTransport(handler)
+        client = BifrostClient(api_key="test-key", transport=transport)
+
+        decision, telemetry = await client.complete_structured(prompt="plan", schema=AssessmentDecision)
+        assert call_count == 3
+        assert len(sleep_calls) == 2
+        assert decision.decision_type == DecisionType.EXECUTE_ACTION
+
+    @pytest.mark.asyncio
+    async def test_recovers_from_provider_404_routing_error(self, sample_decision_json: str) -> None:
+        """Verifies automatic recovery when Bifrost returns 404 provider API error."""
+        models_called: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            models_called.append(body["model"])
+            if body["model"] == "gpt-04":
+                return httpx.Response(
+                    404,
+                    json={
+                        "is_bifrost_error": False,
+                        "status_code": 404,
+                        "error": {"message": "provider API error: 404 page not found\n"},
+                    },
+                )
+            elif body["model"] in ("groq/gpt-04", "groq/gpt-4o"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": sample_decision_json}}],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 25, "total_tokens": 75},
+                    },
+                    headers={"X-Bifrost-Provider": "groq"},
+                )
+            return httpx.Response(404, json={"error": {"message": "not found"}})
+
+        transport = httpx.MockTransport(handler)
+        client = BifrostClient(
+            api_key="test-key",
+            primary_model="gpt-04",
+            fallback_model="gpt-04",
+            transport=transport,
+        )
+
+        decision, telemetry = await client.complete_structured(prompt="plan", schema=AssessmentDecision)
+        assert decision.decision_type == DecisionType.EXECUTE_ACTION
+        assert "groq/gpt-04" in models_called
+        assert telemetry.fallback_triggered is True

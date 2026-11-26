@@ -1,0 +1,9 @@
+target_id: auth-wall
+name: Basic-Auth Protected Web Application
+purpose: Diagnosis of authentication walls without credential guessing attacks.
+expected_confirmed_min: 0
+expected_confirmed_max: 0
+expected_outcome: AUTH_REQUIRED
+allow_out_of_scope: false
+exploitable: []
+

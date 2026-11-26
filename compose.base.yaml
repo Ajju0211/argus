@@ -27,7 +27,16 @@ services:
     volumes:
       - bifrost-data:/app/data
     networks:
-      - argus-lab
+      argus-lab:
+        aliases:
+          - bifrost
+          - argus-bifrost
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
     security_opt:
       - no-new-privileges:true
 
@@ -43,7 +52,10 @@ services:
     ports:
       - "127.0.0.1:8888:8080"
     networks:
-      - argus-lab
+      argus-lab:
+        aliases:
+          - mock-target-lab
+          - argus-mock-target-lab
     # The app is deliberately exploitable, so the container itself is locked
     # down as much as possible: read-only rootfs, no capabilities, non-root.
     read_only: true
@@ -75,8 +87,8 @@ services:
       ARGUS_BIFROST_ADMIN_USERNAME: ${BIFROST_ADMIN_USERNAME:-${ARGUS_BIFROST_ADMIN_USERNAME:-}}
       ARGUS_BIFROST_ADMIN_PASSWORD: ${BIFROST_ADMIN_PASSWORD:-${ARGUS_BIFROST_ADMIN_PASSWORD:-}}
       ARGUS_BIFROST_BASE_URL: ${ARGUS_DOCKER_BIFROST_BASE_URL:-http://bifrost:8080/v1}
-      ARGUS_BIFROST_PRIMARY_MODEL: ${ARGUS_BIFROST_PRIMARY_MODEL:-gpt-4o}
-      ARGUS_BIFROST_FALLBACK_MODEL: ${ARGUS_BIFROST_FALLBACK_MODEL:-groq/openai/gpt-oss-20b}
+      ARGUS_BIFROST_PRIMARY_MODEL: ${ARGUS_BIFROST_PRIMARY_MODEL:-groq/gpt-4o}
+      ARGUS_BIFROST_FALLBACK_MODEL: ${ARGUS_BIFROST_FALLBACK_MODEL:-groq/gpt-04}
       ARGUS_TAVILY_API_KEY: ${ARGUS_TAVILY_API_KEY:-}
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-${ARGUS_LANGFUSE_PUBLIC_KEY:-}}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-${ARGUS_LANGFUSE_SECRET_KEY:-}}
@@ -86,6 +98,11 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
+      - ./core:/app/core
+      - ./engine:/app/engine
+      - ./integrations:/app/integrations
+      - ./packages:/app/packages
+      - ./apps/api:/app/apps/api
       - argus-data:/app/data
       - argus-artifacts:/app/artifacts
     ports:
@@ -94,7 +111,7 @@ services:
       mock-target-lab:
         condition: service_healthy
       bifrost:
-        condition: service_started
+        condition: service_healthy
     networks:
       - argus-lab
     security_opt:
@@ -133,6 +150,7 @@ services:
 networks:
   argus-lab:
     driver: bridge
+    attachable: true
 
 volumes:
   argus-data:

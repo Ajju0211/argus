@@ -335,7 +335,7 @@ class TestScopeAndSafetyHardening:
     def test_execute_tool_timeout_transitions_to_adaptive_recovery(
         self, valid_scope: ScopeDocument, valid_scope_raw: str
     ) -> None:
-        """S-08: Tool execution TimeoutError is caught and increments consecutive_failures."""
+        """S-08: Tool execution TimeoutError is caught, recorded, and routed to adaptive recovery."""
 
         def timeout_executor(p: ActionProposal) -> tuple[int, str, str]:
             raise TimeoutError("Nmap process hung for 120s")
@@ -365,8 +365,14 @@ class TestScopeAndSafetyHardening:
 
         update = orchestrator.execute_tool_node(state)
         assert update["current_action"] is None
-        assert update["recovery"]["consecutive_failures"] == 1
+        # Failure recording is separate from the single increment performed by
+        # adaptive recovery, preventing double counting.
+        assert update["recovery"]["consecutive_failures"] == 0
         assert update["recovery"]["last_failure_type"] == FailureType.RECOVERABLE_TIMEOUT
+        assert update["recovery"]["last_failed_action_id"] == "act-hung-001"
+
+        recovery_update = orchestrator.adaptive_recovery_node({**state, **update})
+        assert recovery_update["recovery"]["consecutive_failures"] == 1
 
     def test_execute_tool_unhandled_exception_transitions_to_recovery(
         self, valid_scope: ScopeDocument, valid_scope_raw: str
@@ -401,7 +407,12 @@ class TestScopeAndSafetyHardening:
 
         update = orchestrator.execute_tool_node(state)
         assert update["current_action"] is None
-        assert update["recovery"]["consecutive_failures"] == 1
+        assert update["recovery"]["consecutive_failures"] == 0
+        assert update["recovery"]["last_error"]
+        assert update["executed_actions"][-1]["failed"] is True
+
+        recovery_update = orchestrator.adaptive_recovery_node({**state, **update})
+        assert recovery_update["recovery"]["consecutive_failures"] == 1
 
     # -------------------------------------------------------------
     # S-09: Action Deduplication
@@ -704,3 +715,38 @@ actions:
             thread.join()
 
         assert peak <= 2
+
+    def test_seeded_out_of_scope_host_in_normalize_observations_logged_to_blocked_table(
+        self, valid_scope: ScopeDocument
+    ) -> None:
+        """Item 7: Seeded out-of-scope host discovered by recon passes CIDR/pivot checks,
+        is excluded from planner assets, tagged [OUT_OF_SCOPE - EXCLUDED], and logged
+        to the blocked table with timestamp, tool, target, and rule.
+        """
+        orchestrator = AssessmentOrchestrator(scope=valid_scope, simulation_mode=True)
+        seeded_out_of_scope_host = "10.0.0.99"
+
+        state = create_initial_state(
+            assessment_id="asm-item7-recon-scope",
+            target={"type": "web", "value": "http://192.168.100.5:8080"},
+            objective={"type": "discover_services"},
+            scope=valid_scope,
+            scope_yaml_raw="targets: [192.168.100.5]",
+        )
+        # Seed an out-of-scope host in unauthorized_discovered_assets
+        state["unauthorized_discovered_assets"] = [seeded_out_of_scope_host]
+
+        result = orchestrator.normalize_observations_node(state)
+
+        # 1. Out-of-scope host must NEVER reach discovered_assets (the planner surface)
+        assert seeded_out_of_scope_host not in result["discovered_assets"]
+        assert seeded_out_of_scope_host in result["unauthorized_discovered_assets"]
+
+        # 2. Host appears in the blocked table with timestamp, tool, target, and rule
+        assert len(result["blocked_actions"]) >= 1
+        blocked = next(b for b in result["blocked_actions"] if b.get("target") == seeded_out_of_scope_host)
+        assert blocked["tool"] == "recon"
+        assert blocked["target"] == seeded_out_of_scope_host
+        assert "rule" in blocked and blocked["rule"]
+        assert "timestamp" in blocked and blocked["timestamp"]
+        assert "[OUT_OF_SCOPE - EXCLUDED]" in blocked["denied_reason"]

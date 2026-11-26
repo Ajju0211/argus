@@ -11,7 +11,7 @@ import urllib.parse
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class TargetConfig(BaseModel):
@@ -109,6 +109,35 @@ class ProtocolConfig(BaseModel):
     denied: list[str] = Field(default=["udp", "icmp", "dns-zone-transfer"])
 
 
+CANONICAL_ACTION_CATEGORIES: frozenset[str] = frozenset({
+    "network_recon",
+    "web_crawl",
+    "service_fingerprint",
+    "active_template_check",
+    "content_discovery",
+    "passive_vuln_scan",
+    "verification_replay",
+})
+
+CATEGORY_ALIASES: dict[str, str] = {
+    "recon": "network_recon",
+    "port_scan": "network_recon",
+    "crawler": "web_crawl",
+    "crawl": "web_crawl",
+    "fingerprint": "service_fingerprint",
+    "active_scan": "active_template_check",
+    "nuclei": "active_template_check",
+    "fuzz": "content_discovery",
+    "fuzzing": "content_discovery",
+    "dirbust": "content_discovery",
+    "dir_bust": "content_discovery",
+    "passive_scan": "passive_vuln_scan",
+    "passive": "passive_vuln_scan",
+    "verify": "verification_replay",
+    "replay": "verification_replay",
+}
+
+
 class ActionConfig(BaseModel):
     """Categorized tool and action permissions."""
 
@@ -128,6 +157,20 @@ class ActionConfig(BaseModel):
         ],
         description="Action categories strictly prohibited from execution",
     )
+
+    @field_validator("allowed_categories", "prohibited_categories", mode="before")
+    @classmethod
+    def normalize_categories(cls, v: Any) -> list[str]:
+        """Normalizes action category aliases to canonical category names (TR-05)."""
+        if not v:
+            return []
+        items = v if isinstance(v, list) else [v]
+        normalized: list[str] = []
+        for item in items:
+            item_str = str(item).strip().lower()
+            canon = CATEGORY_ALIASES.get(item_str, item_str)
+            normalized.append(canon)
+        return normalized
 
 
 class RateLimitsConfig(BaseModel):
@@ -185,7 +228,7 @@ class PivotRule(BaseModel):
         default_factory=lambda: ["network_recon", "active_template_check"],
         description="Action categories permitted through this pivot",
     )
-    requires_foothold: bool = Field(
+    requires_verified_foothold: bool = Field(
         default=True,
         description="Whether active foothold evidence on from_host is required",
     )
@@ -194,21 +237,42 @@ class PivotRule(BaseModel):
         description="Minimum finding severity on from_host",
     )
 
+    @property
+    def requires_foothold(self) -> bool:
+        """Deprecated backward-compatible alias for requires_verified_foothold."""
+        return self.requires_verified_foothold
+
+    @model_validator(mode="before")
+    @classmethod
+    def _map_legacy_requires_foothold(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            if "requires_foothold" in data and "requires_verified_foothold" not in data:
+                data = dict(data)
+                data["requires_verified_foothold"] = data.pop("requires_foothold")
+        return data
+
 
 class ChainConfig(BaseModel):
-    """Explicit authorization envelope for bounded multi-step assessment movement."""
+    """Unified chain and pivot configuration for multi-host assessment movement."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     enabled: bool = Field(
         default=False,
-        description="Whether the scope explicitly authorizes multi-step chain actions",
+        description="Whether the scope explicitly authorizes multi-step chain/pivot actions",
     )
-    max_steps: int = Field(default=3, ge=1, le=10)
-    allowed_steps: list[ChainStepConfig] = Field(default_factory=list)
+    entry_hosts: list[str] = Field(
+        default_factory=list,
+        description="Authorized initial entry hosts from which chains and pivots originate",
+    )
     pivots: list[PivotRule] = Field(
         default_factory=list,
         description="Explicit directed pivot edges for authorized multi-host movement",
+    )
+    max_steps: int = Field(default=3, ge=1, le=10)
+    allowed_steps: list[ChainStepConfig] = Field(
+        default_factory=list,
+        description="[DEPRECATED] Legacy step config, maintained for backward compatibility",
     )
 
 
@@ -226,9 +290,13 @@ class ScopeDocument(BaseModel):
     ports: PortConfig
     protocols: ProtocolConfig = Field(default_factory=ProtocolConfig)
     actions: ActionConfig
+    chain: ChainConfig = Field(
+        default_factory=ChainConfig,
+        description="Unified chain and pivot configuration (Step 1 Track A Challenge 03)",
+    )
     authorized_chain: ChainConfig = Field(
         default_factory=ChainConfig,
-        description="Explicit authorization for bounded multi-step chained actions (L-04)",
+        description="[DEPRECATED] Alias for chain, maintained for backward compatibility",
     )
     rate_limits: RateLimitsConfig = Field(default_factory=RateLimitsConfig)
     network_policy: NetworkPolicyConfig = Field(default_factory=NetworkPolicyConfig)
@@ -242,6 +310,70 @@ class ScopeDocument(BaseModel):
     tool_timeouts: dict[str, int] = Field(
         default_factory=dict, description="Per-tool execution timeout overrides"
     )
+
+    @model_validator(mode="after")
+    def _validate_entry_hosts_and_sync_chain(self) -> "ScopeDocument":
+        """Enforces Option (b): ChainConfig.entry_hosts MUST be a validated subset of targets."""
+        # 1. Synchronize chain and authorized_chain
+        active_chain = self.chain
+        if not active_chain.pivots and not active_chain.entry_hosts and (self.authorized_chain.pivots or self.authorized_chain.entry_hosts):
+            active_chain = self.authorized_chain
+            object.__setattr__(self, "chain", active_chain)
+        else:
+            object.__setattr__(self, "authorized_chain", active_chain)
+
+        # 2. Default entry_hosts to targets.allowed_hosts if omitted/empty
+        resolved_entry_hosts = list(active_chain.entry_hosts)
+        if not resolved_entry_hosts and self.targets.allowed_hosts:
+            resolved_entry_hosts = list(self.targets.allowed_hosts)
+
+        chain_enabled = active_chain.enabled
+
+        if resolved_entry_hosts != active_chain.entry_hosts:
+            updated_chain = active_chain.model_copy(
+                update={"entry_hosts": resolved_entry_hosts, "enabled": chain_enabled}
+            )
+            object.__setattr__(self, "chain", updated_chain)
+            object.__setattr__(self, "authorized_chain", updated_chain)
+            active_chain = updated_chain
+
+        # 3. Validate every entry_host against targets.allowed_hosts and targets.allowed_subnets
+        allowed_hosts_set = set(self.targets.allowed_hosts)
+        subnets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for s in self.targets.allowed_subnets:
+            try:
+                subnets.append(ipaddress.ip_network(s, strict=False))
+            except ValueError:
+                pass
+
+        for entry_host in active_chain.entry_hosts:
+            clean_entry = entry_host.strip()
+            # Direct match
+            if clean_entry in allowed_hosts_set:
+                continue
+            # Wildcard domain match
+            if any(
+                allowed.startswith("*.") and clean_entry.endswith(allowed[1:])
+                for allowed in allowed_hosts_set
+            ):
+                continue
+            # IP within subnet or allowed_hosts
+            try:
+                ip_val = ipaddress.ip_address(clean_entry)
+                in_sub = any(ip_val in net for net in subnets)
+                in_hosts = str(ip_val) in allowed_hosts_set
+                if in_sub or in_hosts:
+                    continue
+            except ValueError:
+                pass
+
+            raise ValueError(
+                f"Scope validation error: entry_host '{clean_entry}' is not authorized in targets "
+                f"(not found in allowed_hosts {sorted(allowed_hosts_set)} or allowed_subnets {self.targets.allowed_subnets}). "
+                "All entry_hosts must be an independently authorized subset of targets."
+            )
+
+        return self
 
 
 _HARMLESS_SCOPE_EXTRAS = frozenset(
@@ -477,7 +609,18 @@ def normalize_scope(raw_scope_data: dict[str, Any] | ScopeDocument | str) -> Sco
     elif isinstance(raw_actions, dict):
         normalized_actions = _normalize_nested_aliases(
             raw_actions,
-            {"allowed": "allowed_categories", "prohibited": "prohibited_categories"},
+            {
+                "allowed": "allowed_categories",
+                "permitted": "allowed_categories",
+                "denied": "prohibited_categories",
+                "prohibited": "prohibited_categories",
+                "blocked": "prohibited_categories",
+                "forbidden": "prohibited_categories",
+                "denied_categories": "prohibited_categories",
+                "blocked_categories": "prohibited_categories",
+                "forbidden_categories": "prohibited_categories",
+                "disallowed_categories": "prohibited_categories",
+            },
             ("allowed_categories", "prohibited_categories"),
         )
         normalized_actions.setdefault("allowed_categories", ["network_recon"])
@@ -509,27 +652,37 @@ def normalize_scope(raw_scope_data: dict[str, Any] | ScopeDocument | str) -> Sco
         data["ports"] = normalized_ports
 
     # 5. Normalize chain aliases.
-    chain_aliases = [data.pop(name, None) for name in ("chain", "multi_step", "lateral_movement")]
-    alias_chain = next((value for value in chain_aliases if value is not None), None)
+    alias_chain = (
+        data.pop("multi_step", None)
+        or data.pop("lateral_movement", None)
+        or data.pop("pivots", None)
+    )
     if alias_chain is not None:
-        if "authorized_chain" in data:
+        if "chain" in data or "authorized_chain" in data:
             raise ValueError(
-                "Specify multi-step authorization either under 'authorized_chain' "
+                "Specify multi-step authorization either under 'chain' / 'authorized_chain' "
                 "or via an alias, not both."
             )
         if isinstance(alias_chain, bool):
-            data["authorized_chain"] = {"enabled": alias_chain}
+            chain_dict = {"enabled": alias_chain}
         elif isinstance(alias_chain, dict):
             c_dict = dict(alias_chain)
             if "allowed_pivots" in c_dict and "pivots" not in c_dict:
                 c_dict["pivots"] = c_dict.pop("allowed_pivots")
-            data["authorized_chain"] = c_dict
+            chain_dict = c_dict
         else:
-            data["authorized_chain"] = alias_chain
+            chain_dict = alias_chain
+        data["chain"] = chain_dict
+        data["authorized_chain"] = chain_dict
+    elif "chain" in data and "authorized_chain" not in data:
+        data["authorized_chain"] = data["chain"]
+    elif "authorized_chain" in data and "chain" not in data:
+        data["chain"] = data["authorized_chain"]
 
-    # 6. Default assessment ID if omitted.
+    # 6. Default assessment ID if omitted. Deterministic so parse and confirm
+    # compute the same digest for the same source document.
     if "assessment_id" not in data:
-        data["assessment_id"] = f"asm-{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}"
+        data["assessment_id"] = "asm-scope"
 
     # 7. Reject unknown fields rather than silently dropping security-relevant input.
     unknown = sorted(key for key in data if key not in _SCOPE_FIELDS)

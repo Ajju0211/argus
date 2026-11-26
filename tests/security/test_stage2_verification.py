@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 
 from apps.api.database import Database
 from apps.api.main import create_app
+from apps.api.routers.assessments import API_KEY_COOKIE
 from core.evidence.evidence_vault import EvidenceVault
 from core.executor.process_runner import run_tool_process
 from core.policy.policy_engine import PolicyEngine
@@ -91,7 +92,7 @@ def test_vulnerability_finding_without_demonstrated_execution_does_not_create_fo
     orchestrator = AssessmentOrchestrator(
         scope=scope,
         evidence_vault=vault,
-        simulation_mode=True,
+        simulation_mode=False,
     )
 
     state = create_initial_state(
@@ -140,7 +141,7 @@ def test_vulnerability_finding_with_demonstrated_execution_creates_foothold(tmp_
     orchestrator = AssessmentOrchestrator(
         scope=scope,
         evidence_vault=vault,
-        simulation_mode=True,
+        simulation_mode=False,
     )
 
     state = create_initial_state(
@@ -287,6 +288,61 @@ def test_api_key_enforcement_blocks_unauthorized_requests(tmp_path: Path) -> Non
         headers={"X-API-Key": "supersecretkey123"},
     )
     assert resp.status_code == 200
+
+
+def test_sse_stream_accepts_cookie_and_query_auth(tmp_path: Path) -> None:
+    """EventSource cannot send headers, so the stream also accepts cookie/query auth."""
+    app = create_app(
+        database_path=tmp_path / "test.db",
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    db: Database = app.state.db
+    app.state.settings = SimpleNamespace(API_KEY="supersecretkey123")
+    client = TestClient(app)
+
+    assessment_id = "asm-auth-stream"
+    db.create(
+        assessment_id=assessment_id,
+        name="Auth stream",
+        status="SUCCESS",
+        target={"type": "web", "value": "http://192.168.100.5:8080"},
+        objective={"type": "discover_services"},
+        scope={"targets": ["192.168.100.5"]},
+        scope_raw="targets: [192.168.100.5]",
+        simulation=True,
+        max_iterations=1,
+        execution_mode="simulation",
+    )
+    db.append_event(assessment_id, "assessment_created", data={"status": "SUCCESS"})
+
+    # 1. HttpOnly dashboard cookie (what the browser EventSource sends).
+    resp = client.get(
+        f"/api/v1/assessments/{assessment_id}/events",
+        headers={"Cookie": f"{API_KEY_COOKIE}=supersecretkey123"},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    assert "assessment_created" in resp.text
+    # `no-transform` prevents compression middlewares (e.g. Next.js) from
+    # gzipping the stream, which would buffer events until the run completes.
+    assert "no-transform" in resp.headers["cache-control"]
+
+    # 2. Query-parameter fallback for header-less stream clients.
+    resp = client.get(
+        f"/api/v1/assessments/{assessment_id}/stream?api_key=supersecretkey123"
+    )
+    assert resp.status_code == 200
+
+    # 3. Query auth must not widen access to the rest of the API.
+    resp = client.get("/api/v1/assessments?api_key=supersecretkey123")
+    assert resp.status_code == 401
+
+    # 4. A bad cookie is still rejected.
+    resp = client.get(
+        f"/api/v1/assessments/{assessment_id}/events",
+        headers={"Cookie": f"{API_KEY_COOKIE}=wrong-key"},
+    )
+    assert resp.status_code == 401
 
 
 # ==============================================================================

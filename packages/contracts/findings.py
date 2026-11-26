@@ -7,18 +7,54 @@ be marked CONFIRMED without valid cryptographic evidence.
 
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
+class LayerStatus(str, Enum):
+    """Execution status of an independent verification layer (FV-01)."""
+
+    PASSED = "PASSED"
+    FAILED = "FAILED"
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+    NOT_ATTEMPTED = "NOT_ATTEMPTED"
+
+
+class VerificationLayer(BaseModel):
+    """Result of an individual verification gate (integrity, validity, or exploitability) (FV-01)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    layer: Literal["integrity", "validity", "exploitability"]
+    status: LayerStatus
+    method: str
+    evidence_ids: list[str] = Field(default_factory=list)
+    checks: list[dict[str, Any]] = Field(default_factory=list)
+    reason: str | None = None
+
+
+class FindingVerification(BaseModel):
+    """Immutable multi-layer verification audit record attached to a finding (FV-01)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    integrity: VerificationLayer
+    validity: VerificationLayer
+    exploitability: VerificationLayer
+    reproduced_at: datetime | None = None
+    reproducer: str | None = None
+
+
 class ConfidenceLevel(str, Enum):
-    """Lifecycle confidence state of a security finding."""
+    """Lifecycle confidence state of a security finding (D-07, FV-01)."""
 
     POTENTIAL = "POTENTIAL"  # Discovered by scanner or version banner match
+    VALIDATED = "VALIDATED"  # Evidence supports claim; impact not reproduced (D-07)
     CONFIRMED = "CONFIRMED"  # Verified by independent reproducibility probe
     REJECTED = "REJECTED"  # Verification probe failed; proven false positive
     UNVERIFIABLE = "UNVERIFIABLE"  # Exploit requires actions prohibited by scope (e.g. DoS)
+    SIMULATED_UNVERIFIED = "SIMULATED_UNVERIFIED"  # Produced under simulation mode (Item 1)
 
 
 class SeverityLevel(str, Enum):
@@ -91,14 +127,39 @@ class Finding(BaseModel):
     proof_summary: dict[str, Any] | None = Field(
         default=None, description="Inclusion proof and verification status"
     )
+    verification: FindingVerification | None = Field(
+        default=None, description="Detailed multi-layer verification record (FV-01)"
+    )
+    cvss_vector: str | None = Field(
+        default=None, description="Standardized CVSS 3.1 vector string"
+    )
+    cvss_score: float | None = Field(
+        default=None, description="Numeric CVSS 3.1 base score (0.0 - 10.0)"
+    )
+    cvss_source: Literal["TEMPLATE", "DERIVED", "ANALYST"] | None = Field(
+        default=None, description="Source provenance of the CVSS score (D-10)"
+    )
+    retest_command: str | None = Field(
+        default=None, description="Deterministic copy-paste command to verify remediation"
+    )
+    remediation_detail: dict[str, Any] | None = Field(
+        default=None, description="Structured remediation guidance (RP-03)"
+    )
     created_at: datetime = Field(..., description="UTC creation timestamp")
 
     @model_validator(mode="after")
     def validate_confirmed_finding_has_evidence(self) -> "Finding":
         """Zero-Hallucination Invariant: CONFIRMED findings must reference real evidence."""
-        if self.confidence == ConfidenceLevel.CONFIRMED and not self.evidence_ids:
-            raise ValueError(
-                f"Zero-Hallucination Violation: CONFIRMED finding '{self.finding_id}' "
-                "must have at least one valid evidence_id linking to verified proof."
-            )
+        if self.confidence == ConfidenceLevel.CONFIRMED:
+            if not self.evidence_ids:
+                raise ValueError(
+                    f"Zero-Hallucination Violation: CONFIRMED finding '{self.finding_id}' "
+                    "must have at least one valid evidence_id linking to verified proof."
+                )
+            if self.verification is not None:
+                if self.verification.exploitability.status != LayerStatus.PASSED:
+                    raise ValueError(
+                        f"Zero-Hallucination Violation: CONFIRMED finding '{self.finding_id}' "
+                        f"requires exploitability status PASSED, got {self.verification.exploitability.status}."
+                    )
         return self

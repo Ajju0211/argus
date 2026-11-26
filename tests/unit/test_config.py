@@ -61,6 +61,18 @@ class TestConfiguration:
             del os.environ["ARGUS_DEFAULT_MAX_ITERATIONS"]
             del os.environ["ARGUS_ENABLE_TAVILY_RESEARCH"]
 
+    def test_node_pacing_seconds_setting(self) -> None:
+        """Item 6: Verify ARGUS_NODE_PACING_SECONDS configuration and override."""
+        # Field default in live is 0.8
+        assert Settings.model_fields["NODE_PACING_SECONDS"].default == 0.8
+
+        os.environ["ARGUS_NODE_PACING_SECONDS"] = "1.5"
+        try:
+            s = Settings()
+            assert s.NODE_PACING_SECONDS == 1.5
+        finally:
+            del os.environ["ARGUS_NODE_PACING_SECONDS"]
+
     def test_settings_singleton_caching(self) -> None:
         s1 = get_settings()
         s2 = get_settings()

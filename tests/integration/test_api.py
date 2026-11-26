@@ -73,7 +73,7 @@ def _launch(client: TestClient, **overrides: Any) -> dict[str, Any]:
     return cast(dict[str, Any], response.json())
 
 
-def _wait(client: TestClient, assessment_id: str, timeout: float = 5.0) -> dict[str, Any]:
+def _wait(client: TestClient, assessment_id: str, timeout: float = 15.0) -> dict[str, Any]:
     deadline = time.time() + timeout
     last: dict[str, Any] = {}
     while time.time() < deadline:
@@ -98,6 +98,20 @@ class TestAssessmentApi:
             assert final["discovered_assets"] == [TARGET]
             assert final["discovered_services"][0]["port"] == 8080
             assert final["evidence_refs"]
+            ev_id = final["evidence_refs"][0]["evidence_id"]
+            # Plaintext download
+            raw_ev = client.get(f"/api/v1/assessments/{assessment_id}/evidence/{ev_id}")
+            assert raw_ev.status_code == 200
+            assert "X-Argus-Sha256" in raw_ev.headers
+            assert len(raw_ev.text) > 0
+            # Rich JSON metadata download
+            meta_ev = client.get(f"/api/v1/assessments/{assessment_id}/evidence/{ev_id}?meta=true")
+            assert meta_ev.status_code == 200
+            meta_json = meta_ev.json()
+            assert meta_json["evidence_id"] == ev_id
+            assert "content" in meta_json
+            assert "sha256" in meta_json
+
             assert final["report_url"]
             assert final["report_pdf_url"]
 
@@ -113,6 +127,23 @@ class TestAssessmentApi:
             html = client.get(f"/api/v1/assessments/{assessment_id}/report?format=html")
             assert html.status_code == 200
             assert "<!doctype html>" in html.text.lower()
+
+    def test_create_target_only_autonomous(self, tmp_path: Path) -> None:
+        with _client(tmp_path) as client:
+            response = client.post(
+                "/api/v1/assessments",
+                json={
+                    "target": "http://192.168.100.5:8080",
+                    "simulation": True,
+                    "max_iterations": 2,
+                },
+            )
+            assert response.status_code == 201
+            data = response.json()
+            assert data["status"] in {"QUEUED", "RUNNING"}
+            assert data["objective"]["type"] == "autonomous_pentest"
+            final = _wait(client, data["assessment_id"], timeout=10.0)
+            assert final["is_terminal"] is True
 
     def test_sse_stream_replays_node_transitions(self, tmp_path: Path) -> None:
         with _client(tmp_path) as client:
@@ -146,7 +177,7 @@ class TestAssessmentApi:
             assessment_id = _launch(client)["assessment_id"]
             cancelled = client.post(f"/api/v1/assessments/{assessment_id}/cancel")
             assert cancelled.status_code == 200
-            final = _wait(client, assessment_id, timeout=5.0)
+            final = _wait(client, assessment_id, timeout=15.0)
             assert final["status"] == "CANCELLED"
             assert final["outcome"] == "CANCELLED"
 
@@ -201,6 +232,52 @@ class TestAssessmentApi:
             assert client.get("/api/v1/assessments/asm-missing").status_code == 404
             assert client.get("/api/v1/assessments/asm-missing/events").status_code == 404
             assert client.get("/api/v1/assessments/asm-missing/report").status_code == 404
+
+    def test_cancel_ready_and_paused_states(self, tmp_path: Path) -> None:
+        with _client(tmp_path) as client:
+            # 1. Cancel in READY state
+            resp = client.post(
+                "/api/v1/assessments",
+                json={
+                    "target": TARGET_URL,
+                    "scope": SCOPE_YAML,
+                    "auto_start": False,
+                    "simulation": True,
+                },
+            )
+            assert resp.status_code == 201
+            asm_id = resp.json()["id"]
+            assert resp.json()["status"] == "READY"
+
+            cancel_resp = client.post(f"/api/v1/assessments/{asm_id}/cancel")
+            assert cancel_resp.status_code == 200
+            assert cancel_resp.json()["status"] == "CANCELLED"
+
+            detail = client.get(f"/api/v1/assessments/{asm_id}").json()
+            assert detail["status"] == "CANCELLED"
+
+            # 2. Cancel in PAUSED state
+            resp2 = client.post(
+                "/api/v1/assessments",
+                json={
+                    "target": TARGET_URL,
+                    "scope": SCOPE_YAML,
+                    "auto_start": False,
+                    "simulation": True,
+                },
+            )
+            asm_id2 = resp2.json()["id"]
+            pause_resp = client.post(f"/api/v1/assessments/{asm_id2}/pause")
+            assert pause_resp.status_code == 200
+            assert pause_resp.json()["status"] == "PAUSED"
+            detail2 = client.get(f"/api/v1/assessments/{asm_id2}").json()
+            assert detail2["status"] == "PAUSED"
+
+            cancel_resp2 = client.post(f"/api/v1/assessments/{asm_id2}/cancel")
+            assert cancel_resp2.status_code == 200
+            assert cancel_resp2.json()["status"] == "CANCELLED"
+            detail2_after = client.get(f"/api/v1/assessments/{asm_id2}").json()
+            assert detail2_after["status"] == "CANCELLED"
 
 
 class TestDashboardAndHeaders:

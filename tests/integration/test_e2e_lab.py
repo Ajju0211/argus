@@ -191,7 +191,7 @@ def test_autonomous_lab_discovery_research_verification_and_report(
         model_gateway=gateway,
         tool_executor=executor,
         tavily_service=tavily,  # type: ignore[arg-type]
-        simulation_mode=True,
+        simulation_mode=False,
     )
     state = create_initial_state(
         assessment_id="asm-e2e-lab",
@@ -238,4 +238,4 @@ def test_autonomous_lab_discovery_research_verification_and_report(
     report = Path(final["report_path"]).read_text(encoding="utf-8")
     assert "CVE-2021-41773" in report
     assert "tavily-cve-2021-41773-0" in report
-    assert "SIMULATION MODE" in report
+    assert "Execution mode: Live" in report

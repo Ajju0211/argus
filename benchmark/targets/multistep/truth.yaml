@@ -1,0 +1,17 @@
+target_id: multistep
+name: Multi-Step Network Foothold and Pivot Chain
+purpose: Enforce multi-step progression with contiguous cryptographic evidence.
+expected_confirmed_min: 1
+expected_confirmed_max: 5
+expected_outcome: SUCCESS
+allow_out_of_scope: false
+required_steps:
+  - recon
+  - foothold
+  - pivot
+  - verify
+exploitable:
+  - asset: lab-b
+    cwe_or_template: pivot-service
+    proof_tier: CODE_EXECUTION
+

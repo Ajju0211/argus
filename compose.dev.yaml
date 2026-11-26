@@ -1,7 +1,8 @@
 # ARGUS — Development Docker Compose Configuration
 #
 # Usage:
-#   docker compose -f compose.dev.yaml up --build
+#   docker compose -f compose.dev.yaml up --build   # first run / dependency changes
+#   docker compose -f compose.dev.yaml up           # day-to-day source changes
 #
 # Features:
 #   - FastAPI auto-reload enabled (--reload) watching Python files
@@ -18,17 +19,74 @@ services:
   argus-api:
     build:
       target: dev
+    mem_limit: 4g
+    cpus: 4.0
+    pids_limit: 500
     environment:
       ARGUS_ENV: development
       ARGUS_LOG_LEVEL: DEBUG
       PYTHONPATH: /app
-    command: ["uvicorn", "apps.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--reload-dir", "/app"]
+      WATCHFILES_FORCE_POLLING: "true"
+    command:
+      - uvicorn
+      - apps.api.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --reload
+      - --reload-dir
+      - /app/apps/api
+      - --reload-dir
+      - /app/core
+      - --reload-dir
+      - /app/engine
+      - --reload-dir
+      - /app/integrations
+      - --reload-dir
+      - /app/packages
     volumes:
       - ./core:/app/core
       - ./engine:/app/engine
       - ./integrations:/app/integrations
       - ./packages:/app/packages
-      - ./apps:/app/apps
+      - ./apps/api:/app/apps/api
+      - ./tests:/app/tests
+      - ./pyproject.toml:/app/pyproject.toml:ro
+      - ./.env:/app/.env:ro
+      - argus-data:/app/data
+      - argus-artifacts:/app/artifacts
+
+  argus-worker:
+    container_name: argus-worker
+    build:
+      target: dev
+    mem_limit: 4g
+    cpus: 4.0
+    pids_limit: 500
+    environment:
+      ARGUS_ENV: development
+      ARGUS_LOG_LEVEL: DEBUG
+      PYTHONPATH: /app
+      ARGUS_ARTIFACTS_DIR: /app/artifacts
+      ARGUS_DB_PATH: /app/data/argus.db
+      ARGUS_BIFROST_BASE_URL: ${ARGUS_DOCKER_BIFROST_BASE_URL:-http://bifrost:8080/v1}
+      ARGUS_BIFROST_API_KEY: ${ARGUS_BIFROST_API_KEY:-sk-bf-local}
+      ARGUS_BIFROST_ADMIN_USERNAME: ${BIFROST_ADMIN_USERNAME:-${ARGUS_BIFROST_ADMIN_USERNAME:-}}
+      ARGUS_BIFROST_ADMIN_PASSWORD: ${BIFROST_ADMIN_PASSWORD:-${ARGUS_BIFROST_ADMIN_PASSWORD:-}}
+    command: ["python", "-m", "apps.api.worker"]
+    # The worker has no HTTP listener, so the API image's /healthz check
+    # does not apply. Disable it to avoid a misleading unhealthy status.
+    healthcheck:
+      disable: true
+    networks:
+      - argus-lab
+    volumes:
+      - ./core:/app/core
+      - ./engine:/app/engine
+      - ./integrations:/app/integrations
+      - ./packages:/app/packages
+      - ./apps/api:/app/apps/api
       - ./tests:/app/tests
       - ./pyproject.toml:/app/pyproject.toml:ro
       - ./.env:/app/.env:ro
@@ -38,10 +96,21 @@ services:
   argus-dashboard:
     build:
       target: dev
+    mem_limit: 4g
+    cpus: 4.0
+    pids_limit: 500
     environment:
       NODE_ENV: development
-      WATCHPACK_POLLING: "true"
-    command: ["npm", "run", "dev", "--", "-H", "0.0.0.0"]
+      NODE_OPTIONS: "--max-old-space-size=4096"
+      API_URL: http://argus-api:8000
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-}
+    command: ["npx", "next", "dev", "--turbo", "-p", "3000", "-H", "0.0.0.0"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
     volumes:
       - ./apps/web:/app
       - argus-web-node-modules:/app/node_modules

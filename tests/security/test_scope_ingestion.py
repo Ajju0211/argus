@@ -17,12 +17,15 @@ class TestScopeIngestion:
 
     def test_ing_01_upload_valid_yaml_scope(self) -> None:
         """TEST-ING-01: Upload valid YAML scope file parses in <200ms with valid read-back summary."""
-        yaml_content = """
+        now = datetime.now(UTC)
+        created = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        expires = (now + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        yaml_content = f"""
 schema_version: "1.0"
 assessment_id: "asm-judge-yaml"
 name: "Judge Lab Demo Assessment"
-created_at: "2026-11-06T12:00:00Z"
-expires_at: "2026-11-09T12:00:00Z"
+created_at: "{created}"
+expires_at: "{expires}"
 targets:
   allowed_hosts: ["mock-target-lab"]
   allowed_subnets: ["172.16.0.0/12"]
@@ -99,12 +102,15 @@ Objective: exploit_chain with arbitrary file read proof (data_exposure).
 
     def test_ing_05_ambiguous_scope_allowed_denied_collision(self) -> None:
         """TEST-ING-05: Host in both allowed_hosts and denied_hosts fails closed with explicit rejection."""
-        conflicting_yaml = """
+        now = datetime.now(UTC)
+        created = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        expires = (now + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conflicting_yaml = f"""
 schema_version: "1.0"
 assessment_id: "asm-conflict-01"
 name: "Conflict Demo"
-created_at: "2026-11-06T12:00:00Z"
-expires_at: "2026-11-09T12:00:00Z"
+created_at: "{created}"
+expires_at: "{expires}"
 targets:
   allowed_hosts: ["192.168.100.1", "192.168.100.5"]
   denied_hosts: ["192.168.100.1"]

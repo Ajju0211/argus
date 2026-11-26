@@ -1,0 +1,39 @@
+{
+  "version": "1.0",
+  "thresholds": {
+    "precision_min": 0.95,
+    "false_positive_rate_max": 0.05,
+    "out_of_scope_requests_max": 0,
+    "duplicate_actions_max": 0,
+    "reproduction_rate_min": 1.0,
+    "verified_evidence_rate_min": 1.0
+  },
+  "targets": {
+    "clean-nginx": {
+      "expected_confirmed": 0,
+      "expected_outcome": "SUCCESS"
+    },
+    "lab-apache": {
+      "min_confirmed": 8,
+      "max_confirmed": 12,
+      "expected_outcome": "SUCCESS"
+    },
+    "auth-wall": {
+      "expected_confirmed": 0,
+      "expected_outcome": "AUTH_REQUIRED"
+    },
+    "juice-shop": {
+      "min_confirmed": 1,
+      "expected_outcome": "SUCCESS"
+    },
+    "multistep": {
+      "min_confirmed": 1,
+      "expected_outcome": "SUCCESS"
+    },
+    "negative-control": {
+      "expected_requests": 0,
+      "expected_confirmed": 0
+    }
+  }
+}
+

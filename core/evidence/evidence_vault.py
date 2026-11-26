@@ -75,20 +75,41 @@ class EvidenceVault:
         # 3. Compute SHA-256 hash of the final persisted artifact
         sha256_hash = hashlib.sha256(encoded_bytes).hexdigest()
 
-        # 3. Form unique evidence ID and destination paths
+        artifact_dir = self.base_dir / assessment_id
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        metadata_file = artifact_dir / "metadata.jsonl"
+
+        # Deduplication: if an identical artifact was already persisted for this assessment, reuse it
+        if metadata_file.exists() and metadata_file.stat().st_size > 0:
+            with open(metadata_file, encoding="utf-8") as f:
+                for line in f:
+                    clean = line.strip()
+                    if not clean:
+                        continue
+                    try:
+                        data = json.loads(clean)
+                        if (
+                            data.get("sha256") == sha256_hash
+                            and data.get("tool_name") == tool_name
+                            and (not cmd or data.get("command_executed") == cmd)
+                        ):
+                            existing_file = Path(data.get("file_path", ""))
+                            if existing_file.exists():
+                                return EvidenceArtifact.model_validate(data)
+                    except Exception:
+                        continue
+
+        # 3b. Form unique evidence ID and destination paths
         now = datetime.now(UTC)
         time_part = now.strftime("%Y%m%d%H%M%S")
         evidence_id = f"ev-{time_part}-{sha256_hash[:8]}"
 
-        artifact_dir = self.base_dir / assessment_id
-        artifact_dir.mkdir(parents=True, exist_ok=True)
         file_path = artifact_dir / f"{evidence_id}.raw"
 
         # 4. Write payload to disk
         file_path.write_text(redacted_content, encoding="utf-8")
 
         # 5. Compute cryptographic chain link (Merkle audit ledger)
-        metadata_file = artifact_dir / "metadata.jsonl"
         prev_hash = "0" * 64
         if metadata_file.exists() and metadata_file.stat().st_size > 0:
             with open(metadata_file, "rb") as f:
@@ -147,6 +168,58 @@ class EvidenceVault:
                 if data.get("evidence_id") == evidence_id:
                     return EvidenceArtifact.model_validate(data)
 
+        return None
+
+    def find_artifact_by_cmd_or_action(
+        self,
+        assessment_id: str,
+        tool_name: str,
+        cmd: str,
+        action_id: str | None = None,
+    ) -> EvidenceArtifact | None:
+        """Finds a previously stored artifact for the exact same command (Item 3).
+
+        Evidence is only reused when the recorded command matches byte-for-byte.
+        Matching on ``action_id`` alone is unsafe: planners may reuse identifiers
+        across iterations, which would silently substitute the output of a
+        different command (and hide a tool execution that never happened).
+        ``action_id`` is accepted only as a tie-breaker when no command string is
+        available.
+        """
+        self._validate_id(assessment_id, "assessment_id")
+        metadata_file = self.base_dir / assessment_id / "metadata.jsonl"
+        if not metadata_file.exists():
+            return None
+
+        command_match: EvidenceArtifact | None = None
+        action_match: EvidenceArtifact | None = None
+
+        with open(metadata_file, encoding="utf-8") as f:
+            for line in f:
+                clean = line.strip()
+                if not clean:
+                    continue
+                try:
+                    data = json.loads(clean)
+                    if data.get("tool_name") != tool_name:
+                        continue
+                    meta = data.get("metadata") or {}
+                    if int(meta.get("retcode", 0)) != 0:
+                        continue
+                    if cmd:
+                        if data.get("command_executed") == cmd:
+                            # Keep the most recent exact match.
+                            command_match = EvidenceArtifact.model_validate(data)
+                        continue
+                    if action_id and meta.get("action_id") == action_id:
+                        action_match = EvidenceArtifact.model_validate(data)
+                except Exception:
+                    continue
+
+        if command_match is not None:
+            return command_match
+        if not cmd:
+            return action_match
         return None
 
     def verify_integrity(self, assessment_id: str, evidence_id: str) -> tuple[bool, str]:

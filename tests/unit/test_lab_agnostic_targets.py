@@ -397,7 +397,7 @@ class TestMultiStepVerificationChaining:
             scope=scope,
             evidence_vault=vault,
             finding_verifier=verifier,
-            simulation_mode=True,
+            simulation_mode=False,
         )
 
         # Store initial discovery evidence and secondary verification evidence

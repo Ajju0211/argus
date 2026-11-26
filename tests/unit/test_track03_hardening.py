@@ -428,7 +428,7 @@ class TestEvidenceProvenance:
         graph = AssessmentOrchestrator(
             scope=scope,
             evidence_vault=vault,
-            simulation_mode=True,
+            simulation_mode=False,
         )
 
         recon_a = vault.store_artifact(
@@ -508,7 +508,7 @@ class TestEvidenceProvenance:
         graph = AssessmentOrchestrator(
             scope=scope,
             evidence_vault=vault,
-            simulation_mode=True,
+            simulation_mode=False,
         )
         verify = vault.store_artifact(
             assessment_id="asm-legacy",

@@ -352,3 +352,45 @@ actions:
     assert final_state["status"] in ("SUCCESS", "COMPLETED", "PARTIAL_SUCCESS", "FAILED")
     assert final_state["completion"]["is_completed"] is True
 
+
+def test_langfuse_tracer_get_trace_url() -> None:
+    """LangfuseTracer should generate direct cloud or custom host URLs."""
+    from integrations.langfuse import LangfuseTracer
+
+    # 1. With mock client providing get_trace_url
+    mock_client = MagicMock()
+    mock_client.get_trace_url.return_value = "https://us.cloud.langfuse.com/project/prj-123/traces/tr-999"
+    tracer = LangfuseTracer(client=mock_client)
+    url = tracer.get_trace_url("tr-999")
+    assert url == "https://us.cloud.langfuse.com/project/prj-123/traces/tr-999"
+    mock_client.get_trace_url.assert_called_with(trace_id="tr-999")
+
+    # 2. Disabled tracer returns None
+    disabled_tracer = LangfuseTracer(enabled=False)
+    assert disabled_tracer.get_trace_url("tr-999") is None
+
+    # 3. None trace ID returns None
+    assert tracer.get_trace_url(None) is None
+
+
+def test_assessment_detail_includes_langfuse_url() -> None:
+    """AssessmentDetail schema must accept and serialize langfuse_url."""
+    from apps.api.models import AssessmentDetail
+
+    detail = AssessmentDetail(
+        id="asm-lf-url-test",
+        status="RUNNING",
+        target={"type": "web", "value": "http://127.0.0.1:8080"},
+        objective={"type": "discover_services"},
+        created_at="2026-11-12T00:00:00Z",
+        langfuse_trace_id="trace-abc",
+        langfuse_session_id="asm-lf-url-test",
+        langfuse_configured=True,
+        langfuse_url="https://us.cloud.langfuse.com/project/p1/traces/trace-abc",
+    )
+    dumped = detail.model_dump()
+    assert dumped["langfuse_url"] == "https://us.cloud.langfuse.com/project/p1/traces/trace-abc"
+    assert dumped["langfuse_trace_id"] == "trace-abc"
+    assert dumped["langfuse_session_id"] == "asm-lf-url-test"
+
+

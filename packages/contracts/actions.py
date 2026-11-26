@@ -97,8 +97,14 @@ class ActionProposal(BaseModel):
         default_factory=dict, description="Typed parameters for the tool adapter"
     )
     rationale: str = Field(..., description="LLM explanation for why this action is required")
+    hypothesis: str | None = Field(
+        default=None, description="Specific hypothesis about target state or vulnerability"
+    )
     expected_evidence: str = Field(
         ..., description="Hypothesis of what evidence should be returned"
+    )
+    abort_condition: str | None = Field(
+        default=None, description="Explicit condition when to abandon this attack vector"
     )
     timeout_seconds: int = Field(default=120, ge=5, le=600, description="Execution timeout limit")
     parent_action_id: str | None = Field(
@@ -154,6 +160,12 @@ class AssessmentDecision(BaseModel):
 
     decision_type: DecisionType = Field(..., description="The agent's strategic decision")
     rationale: str = Field(..., description="Strategic reasoning for this decision")
+    hypothesis: str | None = Field(
+        default=None, description="Current test hypothesis regarding target status or finding"
+    )
+    abort_condition: str | None = Field(
+        default=None, description="Condition when current line of testing should be aborted"
+    )
     proposed_action: ActionProposal | None = Field(
         default=None, description="Proposed tool execution when decision_type is EXECUTE_ACTION"
     )

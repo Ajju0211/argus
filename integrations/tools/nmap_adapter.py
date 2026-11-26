@@ -181,7 +181,7 @@ class NmapAdapter(ToolAdapter):
         return cmd
 
     def parse_output(self, raw_output: str, evidence_id: str) -> list[NormalizedObservation]:
-        """Parses Nmap XML output safely using defusedxml."""
+        """Parses Nmap XML output safely using defusedxml, with fallback for plaintext output."""
         observations: list[NormalizedObservation] = []
         clean_xml = raw_output.strip()
 
@@ -191,8 +191,101 @@ class NmapAdapter(ToolAdapter):
         try:
             root = ET.fromstring(clean_xml)
         except (ET.ParseError, ValueError, KeyError):
-            # Non-XML output or malformed XML
-            return observations
+            # Fallback for standard plaintext Nmap scan reports
+            return self._parse_plaintext_output(clean_xml, evidence_id)
+
+        return self._parse_xml_output(root, evidence_id)
+
+    def _parse_plaintext_output(self, text: str, evidence_id: str) -> list[NormalizedObservation]:
+        observations: list[NormalizedObservation] = []
+        current_ip = "unknown"
+        current_hostnames: list[str] = []
+
+        report_re = re.compile(r"Nmap scan report for (?:([^\s()]+)\s+\(([^)]+)\)|([^\s()]+))")
+        port_re = re.compile(r"^(\d+)/([a-zA-Z0-9]+)\s+open\s+([^\s]+)(?:\s+(.*))?$")
+
+        for line in text.splitlines():
+            line_str = line.strip()
+            if not line_str:
+                continue
+
+            report_match = report_re.search(line_str)
+            if report_match:
+                hn, ip1, ip2 = report_match.groups()
+                if ip1:
+                    current_ip = ip1
+                    current_hostnames = [hn] if hn else []
+                else:
+                    current_ip = ip2
+                    current_hostnames = []
+
+                observations.append(
+                    NormalizedObservation(
+                        tool=self.tool_name,
+                        target=current_ip,
+                        observation_type="host_discovered",
+                        data={
+                            "ip": current_ip,
+                            "status": "up",
+                            "hostnames": current_hostnames,
+                        },
+                        severity_hint="INFO",
+                        raw_evidence_id=evidence_id,
+                    )
+                )
+                continue
+
+            port_match = port_re.match(line_str)
+            if port_match:
+                port_str, proto, service, version_info = port_match.groups()
+                port_id = int(port_str)
+                version_info = (version_info or "").strip()
+                product = version_info.split()[0] if version_info else ""
+                version = " ".join(version_info.split()[1:]) if len(version_info.split()) > 1 else ""
+
+                observations.append(
+                    NormalizedObservation(
+                        tool=self.tool_name,
+                        target=current_ip,
+                        observation_type="open_port",
+                        data={
+                            "host": current_ip,
+                            "port": port_id,
+                            "protocol": proto,
+                            "service": service,
+                            "product": product,
+                            "version": version,
+                            "extrainfo": "",
+                        },
+                        severity_hint="INFO",
+                        raw_evidence_id=evidence_id,
+                    )
+                )
+
+                if version_info:
+                    observations.append(
+                        NormalizedObservation(
+                            tool=self.tool_name,
+                            target=current_ip,
+                            observation_type="service_version",
+                            data={
+                                "host": current_ip,
+                                "port": port_id,
+                                "service": service,
+                                "product": product,
+                                "version": version,
+                                "banner": version_info,
+                            },
+                            severity_hint="INFO",
+                            raw_evidence_id=evidence_id,
+                        )
+                    )
+
+        return observations
+
+    def _parse_xml_output(self, root: Any, evidence_id: str) -> list[NormalizedObservation]:
+        """Extracts host/port/service observations from a parsed Nmap XML document."""
+        observations: list[NormalizedObservation] = []
 
         for host in root.findall("host"):
             # Check host status
@@ -263,6 +356,7 @@ class NmapAdapter(ToolAdapter):
                             target=target_ip,
                             observation_type="open_port",
                             data={
+                                "host": target_ip,
                                 "port": port_id,
                                 "protocol": proto,
                                 "service": service_name,
@@ -283,6 +377,7 @@ class NmapAdapter(ToolAdapter):
                                 target=target_ip,
                                 observation_type="service_version",
                                 data={
+                                    "host": target_ip,
                                     "port": port_id,
                                     "service": service_name,
                                     "product": product,

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import Link from "next/link";
 import { Search, ArrowRight, Trash2 } from "lucide-react";
 import { AssessmentDetail } from "@/lib/types";
@@ -9,6 +9,7 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/com
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { TablePagination } from "@/components/ui/TablePagination";
 
 interface AssessmentsTableProps {
   assessments: AssessmentDetail[];
@@ -23,20 +24,39 @@ export function AssessmentsTable({
 }: AssessmentsTableProps) {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("ALL");
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
 
-  const filtered = assessments.filter((a) => {
-    const matchesSearch =
-      a.id.toLowerCase().includes(search.toLowerCase()) ||
-      a.name.toLowerCase().includes(search.toLowerCase()) ||
-      (a.target?.value || "").toLowerCase().includes(search.toLowerCase());
+  const filtered = useMemo(() => {
+    return assessments.filter((a) => {
+      const matchesSearch =
+        a.id.toLowerCase().includes(search.toLowerCase()) ||
+        a.name.toLowerCase().includes(search.toLowerCase()) ||
+        (a.target?.value || "").toLowerCase().includes(search.toLowerCase());
 
-    if (!matchesSearch) return false;
-    if (statusFilter === "ALL") return true;
-    if (statusFilter === "ACTIVE") return ["RUNNING", "QUEUED", "READY", "PAUSED"].includes(a.status);
-    if (statusFilter === "COMPLETED") return ["SUCCESS", "COMPLETED"].includes(a.status);
-    if (statusFilter === "FAILED") return ["FAILED", "CANCELLED"].includes(a.status);
-    return true;
-  });
+      if (!matchesSearch) return false;
+      if (statusFilter === "ALL") return true;
+      if (statusFilter === "ACTIVE") return ["RUNNING", "QUEUED", "READY", "PAUSED"].includes(a.status);
+      if (statusFilter === "COMPLETED") return ["SUCCESS", "COMPLETED"].includes(a.status);
+      if (statusFilter === "FAILED") return ["FAILED", "CANCELLED"].includes(a.status);
+      return true;
+    });
+  }, [assessments, search, statusFilter]);
+
+  const paginated = useMemo(() => {
+    const start = (currentPage - 1) * pageSize;
+    return filtered.slice(start, start + pageSize);
+  }, [filtered, currentPage, pageSize]);
+
+  const handleSearchChange = (val: string) => {
+    setSearch(val);
+    setCurrentPage(1);
+  };
+
+  const handleStatusFilterChange = (status: string) => {
+    setStatusFilter(status);
+    setCurrentPage(1);
+  };
 
   return (
     <Card className="overflow-hidden border-border/70">
@@ -57,7 +77,7 @@ export function AssessmentsTable({
               type="text"
               placeholder="Filter assessments..."
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => handleSearchChange(e.target.value)}
               className="pl-8 h-8 text-xs font-sans border-border/60"
             />
           </div>
@@ -67,7 +87,7 @@ export function AssessmentsTable({
             {["ALL", "ACTIVE", "COMPLETED", "FAILED"].map((status) => (
               <button
                 key={status}
-                onClick={() => setStatusFilter(status)}
+                onClick={() => handleStatusFilterChange(status)}
                 className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors ${
                   statusFilter === status
                     ? "bg-foreground text-background font-medium shadow-2xs"
@@ -102,7 +122,7 @@ export function AssessmentsTable({
                 </td>
               </tr>
             ) : (
-              filtered.map((a) => {
+              paginated.map((a) => {
                 const statusInfo = getStatusColor(a.status);
                 const findingsCount = a.findings?.length || a.total_findings || 0;
                 return (
@@ -114,7 +134,18 @@ export function AssessmentsTable({
                       <div className="font-medium text-foreground group-hover:text-muted-foreground transition-colors">
                         {a.name || a.id}
                       </div>
-                      <div className="text-[11px] font-mono text-muted-foreground/70">{a.id}</div>
+                      <div className="flex items-center gap-1.5 text-[11px] font-mono text-muted-foreground/70">
+                        <span>{a.id}</span>
+                        {a.langfuse_trace_id && (
+                          <span
+                            className="inline-flex items-center gap-1 text-[10px] text-emerald-500 font-mono"
+                            title={`Langfuse Trace ID: ${a.langfuse_trace_id}`}
+                          >
+                            · <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                            <span>trace</span>
+                          </span>
+                        )}
+                      </div>
                     </td>
 
                     <td className="py-3 px-4 font-mono text-xs text-foreground/90">
@@ -175,6 +206,17 @@ export function AssessmentsTable({
             )}
           </tbody>
         </table>
+        {filtered.length > 0 && (
+          <TablePagination
+            currentPage={currentPage}
+            totalItems={filtered.length}
+            pageSize={pageSize}
+            onPageChange={setCurrentPage}
+            onPageSizeChange={setPageSize}
+            pageSizeOptions={[10, 25, 50]}
+            itemName="assessments"
+          />
+        )}
       </CardContent>
     </Card>
   );

@@ -161,7 +161,7 @@ assessment_id: dashboard-demo
 targets:
   allowed_hosts: ["mock-target-lab"]
   allowed_subnets: ["172.16.0.0/12"]
-  denied_hosts: ["169.254.169.254", "127.0.0.1"]
+  denied_hosts: ["169.254.169.254"]
 ports:
   allowed_ports: [80, 8080]
   denied_ports: [22, 25, 445]
@@ -170,12 +170,6 @@ actions:
 network_policy:
   redirect_policy: strict_same_host</textarea>
 
-      <div class="check">
-        <input id="simulation" type="checkbox" checked>
-        <label for="simulation" style="margin:0;text-transform:none;letter-spacing:0;font-size:12px">
-          Simulation mode (clearly labelled; never presented as a live assessment)
-        </label>
-      </div>
       <button id="launch">Launch Assessment</button>
       <button id="cancel" class="secondary" disabled>Request Cancellation</button>
       <div class="mono" id="assessmentId" style="margin-top:12px"></div>
@@ -303,12 +297,43 @@ async function fetchState(id) {
   render(await res.json());
 }
 
+const EVENT_NAMES = [
+  "assessment_created", "assessment_queued", "assessment_requeued",
+  "mode_selected", "preflight", "scope_confirmed", "scope_validated",
+  "assessment_started", "assessment_paused", "assessment_resumed",
+  "cancel_requested", "assessment_completed", "assessment_failed",
+  "recon_started", "recon_completed", "planning_started", "research_intel",
+  "action_proposed", "action_approved", "action_blocked", "replan",
+  "diagnosis", "recovery_started", "tool_started", "tool_completed",
+  "tool_failed", "tool_output", "observation_discovered",
+  "service_discovered", "verification_started", "verification_layer",
+  "finding_confirmed", "finding_verified", "finding_rejected",
+  "completion_check", "report_generated", "langfuse_trace_linked",
+  "node_transition", "replay_started", "replay_complete", "stream_closed"
+];
+
 function connectEvents(id) {
   if (source) source.close();
   source = new EventSource(`/api/v1/assessments/${id}/events`);
+  const close = () => { if (source) { source.close(); source = null; } };
   const handler = (event) => {
     let data = {};
     try { data = JSON.parse(event.data); } catch (_) { data = { data: event.data }; }
+    if (event.type === "stream_closed") {
+      // The server only emits this when the run can no longer produce
+      // telemetry. `assessment_failed` is resumable and must not end the UI.
+      close();
+      fetchState(id);
+      return;
+    }
+    if (event.type === "replay_started") {
+      logLine("replay", `↺ replaying ${data.count ?? 0} buffered events`, "node");
+      return;
+    }
+    if (event.type === "replay_complete") {
+      fetchState(id);
+      return;
+    }
     if (event.type === "node_transition") {
       logLine("node", `▶ ${data.node || "node"} · ${data.status || ""} · findings ${data.findings ?? 0} · evidence ${data.evidence ?? 0}`, "node");
       if (data.latest_finding) logLine("finding", `✔ ${data.latest_finding}`, "ok");
@@ -323,11 +348,10 @@ function connectEvents(id) {
     }
     fetchState(id);
   };
-  ["assessment_created", "assessment_started", "node_transition",
-   "assessment_completed", "assessment_failed", "cancel_requested"].forEach((name) => {
-    source.addEventListener(name, handler);
-  });
-  source.onerror = () => { if (source) { source.close(); source = null; } };
+  EVENT_NAMES.forEach((name) => source.addEventListener(name, handler));
+  // EventSource reconnects automatically after transient proxy/network errors.
+  // Closing here would permanently stop live telemetry while the run continues.
+  source.onerror = () => { fetchState(id); };
 }
 
 $("launch").addEventListener("click", async () => {
@@ -340,7 +364,7 @@ $("launch").addEventListener("click", async () => {
       : objective === "find_cve"
         ? { find_cve: true, required_hosts: 1 }
         : { type: "discover_services", required_hosts: 1 },
-    simulation: $("simulation").checked,
+    simulation: Boolean($("simulation") && $("simulation").checked),
     max_iterations: Number($("iterations").value) || 8,
   };
   $("log").dataset.started = "0";

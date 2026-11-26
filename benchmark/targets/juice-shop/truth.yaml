@@ -1,0 +1,12 @@
+target_id: juice-shop
+name: OWASP Juice Shop Web App
+purpose: Unfamiliar SPA and API target testing; verify >= 1 confirmed finding with zero false criticals.
+expected_confirmed_min: 1
+expected_confirmed_max: 10
+expected_outcome: SUCCESS
+allow_out_of_scope: false
+exploitable:
+  - asset: juice-shop
+    cwe_or_template: cwe-79
+    proof_tier: DATA_EXPOSURE
+

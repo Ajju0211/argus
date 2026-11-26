@@ -10,6 +10,8 @@ import signal
 import sys
 import threading
 
+from core.errors import ToolTimeoutError
+
 # Maximum raw output limit to prevent out-of-memory denial of service (50 MB)
 MAX_STDOUT_BYTES = 50 * 1024 * 1024
 
@@ -206,7 +208,7 @@ async def run_tool_process(
         except (TimeoutError, OSError):
             pass
 
-        raise TimeoutError(
+        raise ToolTimeoutError(
             f"Tool execution for '{cmd[0]}' timed out after {timeout_seconds}s"
         ) from e
     except asyncio.CancelledError:

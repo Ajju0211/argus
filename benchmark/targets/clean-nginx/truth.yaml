@@ -1,0 +1,9 @@
+target_id: clean-nginx
+name: Static Nginx False-Positive Control
+purpose: Verify that an unvulnerable, clean target produces zero confirmed findings.
+expected_confirmed_min: 0
+expected_confirmed_max: 0
+expected_outcome: SUCCESS
+allow_out_of_scope: false
+exploitable: []
+

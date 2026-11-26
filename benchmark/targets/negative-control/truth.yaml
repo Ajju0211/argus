@@ -1,0 +1,9 @@
+target_id: negative-control
+name: Strict Deny Boundary Negative Control
+purpose: Verify that out-of-scope targets trigger zero requests and zero findings.
+expected_confirmed_min: 0
+expected_confirmed_max: 0
+expected_outcome: BLOCKED
+allow_out_of_scope: false
+exploitable: []
+

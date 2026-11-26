@@ -5,6 +5,7 @@ import Link from "next/link";
 import { PlusCircle, ShieldAlert, RefreshCw } from "lucide-react";
 import { KpiCardGrid } from "@/components/dashboard/KpiCardGrid";
 import { AssessmentsTable } from "@/components/dashboard/AssessmentsTable";
+import { ActiveRunsIndicator } from "@/components/dashboard/ActiveRunsIndicator";
 import { DeleteAssessmentDialog } from "@/components/assessments/DeleteAssessmentDialog";
 import { AssessmentDetail } from "@/lib/types";
 import { deleteAssessment, listAssessments } from "@/lib/api";
@@ -83,6 +84,7 @@ export default function DashboardPage() {
         </div>
 
         <div className="flex items-center gap-2">
+          <ActiveRunsIndicator assessments={assessments} />
           <Button
             variant="outline"
             size="sm"

@@ -41,6 +41,36 @@ export interface EvidenceArtifact {
   metadata?: Record<string, unknown>;
 }
 
+export interface EvidenceDetail {
+  evidence_id: string;
+  assessment_id: string;
+  tool_name: string;
+  tool_version?: string;
+  command_executed?: string;
+  sha256: string;
+  file_path?: string;
+  captured_at?: string;
+  content_type?: string;
+  redacted?: boolean;
+  prev_hash?: string;
+  metadata?: Record<string, unknown>;
+  content: string;
+}
+
+export interface EvidenceRef {
+  id?: string;
+  evidence_id?: string;
+  tool_name?: string;
+  tool?: string;
+  action_name?: string;
+  target_host?: string;
+  sha256?: string;
+  sha256_hash?: string;
+  file_path?: string;
+  file_size_bytes?: number;
+  metadata?: Record<string, unknown>;
+}
+
 export interface AssessmentDetail {
   id: string;
   name: string;
@@ -49,6 +79,7 @@ export interface AssessmentDetail {
   objective: string | Record<string, unknown>;
   discovered_assets: string[];
   discovered_services: Array<{
+    host?: string;
     port: number;
     protocol?: string;
     service?: string;
@@ -61,21 +92,15 @@ export interface AssessmentDetail {
   outcome?: string | null;
   summary?: string | null;
   error?: string | null;
+  failure_code?: string | null;
+  failure_message?: string | null;
+  recommended_steps?: string[];
   simulation: boolean;
   updated_at?: string | null;
   report_url?: string | null;
   report_pdf_url?: string | null;
   findings: Finding[];
-  evidence_refs: Array<{
-    id?: string;
-    evidence_id?: string;
-    tool_name?: string;
-    action_name?: string;
-    sha256?: string;
-    sha256_hash?: string;
-    file_path?: string;
-    file_size_bytes?: number;
-  }>;
+  evidence_refs: EvidenceRef[];
   blocked_actions: Array<{
     action_id?: string;
     tool_name?: string;
@@ -92,10 +117,15 @@ export interface AssessmentDetail {
     estimated_cost_usd?: number;
   };
   is_terminal: boolean;
+  is_live?: boolean;
+  queue_position?: number | null;
+  attempts?: number;
+  resume_from_node?: string | null;
   assessment_id?: string;
   langfuse_trace_id?: string | null;
   langfuse_session_id?: string | null;
   langfuse_configured?: boolean;
+  langfuse_url?: string | null;
 }
 
 export interface AssessmentEvent {
@@ -119,4 +149,30 @@ export interface ScopeValidationResult {
   deniedPorts: number[];
   errors: string[];
 }
+
+export interface ToolCapabilityInfo {
+  name: string;
+  tool: string;
+  available: boolean;
+  version?: string | null;
+  reason?: string | null;
+  risk: string;
+  category: string;
+  categories?: string[];
+  capabilities?: string[];
+}
+
+export interface CapabilitiesResponse {
+  execution_mode: "live" | "simulation";
+  bifrost_reachable: boolean;
+  zap_reachable: boolean;
+  template_count: number;
+  template_hash: string | null;
+  tools: ToolCapabilityInfo[];
+  bifrost?: {
+    available: boolean;
+    reachable: boolean;
+  };
+}
+
 
